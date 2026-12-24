@@ -4,6 +4,8 @@ Use several Claude Code accounts in [Rex](https://www.superlogical.com/rex), on 
 
 - **See every account's limits** as bars, next to your sessions, in a pane on the right.
 - **See what needs you**: sessions are grouped by needs you, working, ready and earlier.
+- **Cloud sessions in the same list**: with `cloud` set up, sessions on your other machines show next to the local ones. Install both tools in `~/.local/bin` there too.
+- **Swap the subscription**: pick a session, then an account. The one with the most room is on top, and you can sign in to a new one right there. You always choose; it never switches by itself.
 - **Continue a session with another account.** Pick the session, pick the account, press Enter.
 - **Choose where Claude runs**: this computer or a cloud machine, each with its own accounts.
 - **Bind an account to a folder**, so work projects always open with the work account.

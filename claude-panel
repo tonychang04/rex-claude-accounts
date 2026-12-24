@@ -4,9 +4,10 @@ and it continues there. Needs claude-as next to it. It reads names, limits and s
 
   claude-panel            the panel: arrows or j/k, Enter, / to search, r to refresh, q to close; the mouse works too
   claude-panel --once     print it once and exit
+  claude-panel --json     accounts and sessions of this machine, for a panel on another machine
   claude-panel --record   for your Claude Code status line: saves the limits it is given on stdin, prints nothing
 """
-import curses, glob, json, locale, os, re, sys, time
+import curses, glob, json, locale, os, re, shlex, subprocess, sys, threading, time, unicodedata
 
 HOME = os.path.expanduser("~")
 MAIN = HOME + "/.claude"
@@ -14,6 +15,8 @@ ROOT = os.environ.get("CLAUDE_ACCOUNTS_DIR", HOME + "/.claude-accounts")
 USAGE = os.environ.get("CLAUDE_USAGE_DIR", MAIN + "/usage")
 TOOL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-as")
 PLAIN, DIM, BOLD, GREEN, AMBER, RED, BLUE = range(7)
+CLOUD = os.environ.get("CLAUDE_PANEL_CLOUD")   # {"list": argv, "ssh": argv, "tty": argv}; "{name}" stands for the machine
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*\Z")
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
@@ -55,6 +58,21 @@ def window(d, key, now):
     return (0, None) if end and end < now else (float(p), end - now if end else None)
 
 
+_who = {}
+
+
+def signed_in(n):
+    """whether a login was made in this account's folder; reads the profile Claude Code keeps there, not the login"""
+    p = HOME + "/.claude.json" if n == "main" else "%s/%s/.claude.json" % (ROOT, n)
+    try:
+        key = (p, os.path.getmtime(p))
+    except OSError:
+        return False
+    if key not in _who:
+        _who[key] = bool((load(p) or {}).get("oauthAccount"))
+    return _who[key]
+
+
 def accounts():
     now, new = time.time(), {}
     for d in readings():
@@ -64,8 +82,14 @@ def accounts():
     for n in ["main"] + sorted(os.path.basename(p.rstrip("/")) for p in glob.glob(ROOT + "/*/")):
         d = new.get("default" if n == "main" else n)
         out.append({"id": n, "name": "normal login" if n == "main" else n, "five": window(d, "five", now),
-                    "week": window(d, "week", now), "age": now - d["t"] if d else None})
+                    "week": window(d, "week", now), "age": now - d["t"] if d else None, "in": bool(d) or signed_in(n)})
     return out
+
+
+def used(a):
+    """the fuller of the two windows, which is the one that stops you; accounts without a reading come last"""
+    p = [x[0] for x in (a["five"], a["week"]) if x[0] is not None]
+    return max(p) if p else 101 if a["in"] else 102
 
 
 def alive(pid):
@@ -86,7 +110,7 @@ def sessions(limit=80):
             if d and d.get("sessionId") and d["sessionId"] not in seen and alive(d.get("pid")):
                 seen.add(d["sessionId"])
                 state = {"busy": "work", "waiting": "wait", "shell": "back"}.get(d.get("status"), "idle")
-                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": d.get("name") or "Untitled", "acct": acct,
+                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": clean(d.get("name") or "Untitled"), "acct": acct,
                             "state": state, "t": (d.get("statusUpdatedAt") or d.get("updatedAt") or 0) / 1000.0})
     files = []
     for p in glob.glob(MAIN + "/projects/*/*.jsonl"):
@@ -141,8 +165,55 @@ def title(path):
                 c = next((b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text"), "")
             if isinstance(c, str) and not c.lstrip().startswith("<"):
                 first = c
-    _titles[key] = (cwd, " ".join((own or auto or first).split()))
+    _titles[key] = (cwd, clean(" ".join((own or auto or first).split())))
     return _titles[key]
+
+
+class Cloud:
+    """sessions and accounts of the other machines, read in the background through the command from the settings"""
+
+    def __init__(self):
+        self.conf, self.data, self.busy, self.t = json.loads(CLOUD) if CLOUD else None, {}, False, 0
+
+    def refresh(self, force=False):
+        if self.conf and not self.busy and (force or time.time() - self.t > 180):
+            self.busy = True
+            threading.Thread(target=self.read, daemon=True).start()
+
+    @staticmethod
+    def out(argv):
+        try:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def argv(self, kind, name, line):
+        return [a.replace("{name}", name) for a in self.conf[kind]] + [line]
+
+    def read(self):
+        try:
+            names = [n for n in self.out(self.conf["list"]).split() if re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", n)]
+            jobs = [threading.Thread(target=self.one, args=(n,), daemon=True) for n in names[:30]]
+            [j.start() for j in jobs]
+            [j.join() for j in jobs]
+            for n in set(self.data) - set(names):
+                self.data.pop(n, None)
+        finally:
+            self.busy, self.t = False, time.time()
+
+    def one(self, name):
+        try:
+            d = json.loads(self.out(self.argv("ssh", name, "$HOME/.local/bin/claude-panel --json")))
+            # another machine wrote this: take only what fits
+            ses = [dict(id=x["id"], cwd=clean(x["cwd"]), name=clean(x["name"]), acct=x["acct"], state=x["state"], t=float(x["t"]), place=name)
+                   for x in d["sessions"] if re.match(r"[0-9a-f-]{36}\Z", x["id"]) and x["state"] in MARKS and (not x["acct"] or NAME.match(x["acct"]))]
+            acc = [dict(a, five=tuple(a["five"]), week=tuple(a["week"]), name=clean(a["name"])) for a in d["accounts"] if NAME.match(a["id"])]
+            self.data[name] = {"sessions": ses, "accounts": acc}
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def sessions(self):
+        return [s for d in list(self.data.values()) for s in d["sessions"]]
 
 
 # ---------------------------------------------------------------- rows: a row is a list of (text, style)
@@ -152,8 +223,25 @@ def span(s):
     return "%dd" % (s // 86400) if s >= 172800 else "%dh" % (s // 3600) if s >= 7200 else "%dm" % max(1, s // 60)
 
 
+def clean(s):
+    return "".join(c for c in str(s) if c.isprintable())
+
+
+def wide(s):
+    """columns on the screen: many Asian letters and emoji take two, joined marks none"""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
 def cut(s, n):
-    return s if len(s) <= n else s[:max(0, n - 1)].rstrip() + "…"
+    if wide(s) <= n:
+        return s
+    while s and wide(s) > n - 1:
+        s = s[:-1]
+    return s.rstrip() + "…" if n > 0 else ""
+
+
+def pad(s, n):
+    return s + " " * (n - wide(s))
 
 
 def tone(p):
@@ -174,24 +262,35 @@ def meter(label, w, n):
     return [(label + " ", DIM)] + bar(p, n) + [(" %3d%%" % p, tone(p) if p >= 80 else PLAIN), (("  " + span(left) if left else "").ljust(6), DIM)]
 
 
-def account_row(a, w):
-    name = cut(a["name"], 20).ljust(21)
+def account_row(a, w, best=None):
+    name = pad(cut(a["name"], 20), 21)
     if a["age"] is None:
-        return [(name, PLAIN), ("no reading yet, shows after its first answer" if w >= 68 else "no reading yet", DIM)]
+        text = "not signed in" if not a["in"] else "signed in, limits show after its first answer" if w >= 68 else "signed in"
+        return [(name, PLAIN), (text, DIM)]
     n = max(4, min(14, (w - 21 - 36) // 2))
     row = [(name, PLAIN)] + meter("5h", a["five"], n) + meter("week", a["week"], n)
-    if a["age"] > 3600 and w >= 21 + 36 + 2 * n + 8:
+    if a["id"] == best and w >= 21 + 36 + 2 * n + 10:
+        row.append(("most room", GREEN))
+    elif a["age"] > 3600 and w >= 21 + 36 + 2 * n + 8:
         row.append(("%s old" % span(a["age"]), DIM))
     return row
 
 
+def roomiest(acc):
+    known = [a for a in acc if a["age"] is not None]
+    return min(known, key=used)["id"] if len(known) > 1 else None
+
+
+MARKS = {"work": ("", BLUE), "wait": ("?", AMBER), "back": ("◐", BLUE), "idle": ("●", GREEN), "saved": ("○", DIM)}
+
+
 def session_row(s, w, tick=0):
-    mark = {"work": (SPIN[tick % len(SPIN)], BLUE), "wait": ("?", AMBER), "back": ("◐", BLUE), "idle": ("●", GREEN), "saved": ("○", DIM)}[s["state"]]
-    where = "~" if s["cwd"].rstrip("/") == HOME else os.path.basename(s["cwd"].rstrip("/")) or "/"
+    mark = (SPIN[tick % len(SPIN)], BLUE) if s["state"] == "work" else MARKS[s["state"]]
+    where = s["place"] if s.get("place") else "~" if s["cwd"].rstrip("/") == HOME else os.path.basename(s["cwd"].rstrip("/")) or "/"
     acct = "" if s["acct"] in ("", "main") else s["acct"]
     right = "  ".join(x for x in (cut(acct, 18), cut(where, 18) if w >= 60 else "", span(time.time() - s["t"]).rjust(3)) if x)
-    room = max(8, w - len(right) - 4)
-    return [mark, (" ", PLAIN), (cut(s["name"], room).ljust(room), DIM if s["state"] == "saved" else PLAIN), ("  " + right, DIM)]
+    room = max(8, w - wide(right) - 4)
+    return [mark, (" ", PLAIN), (pad(cut(s["name"], room), room), DIM if s["state"] == "saved" else PLAIN), ("  " + right, DIM)]
 
 
 GROUPS = [("wait", "NEEDS YOU"), ("work", "WORKING"), ("back", "RUNNING A JOB"), ("idle", "READY"), ("saved", "EARLIER")]
@@ -205,7 +304,7 @@ def lines(ses, query, w, tick=0):
     """[(row, session or None)] grouped by state; the search looks at title, folder and account"""
     q, out = query.lower().split(), []
     for state, head in GROUPS:
-        hit = [s for s in ses if s["state"] == state and all(x in (s["name"] + " " + s["cwd"] + " " + (s["acct"] if s["acct"] != "main" else "")).lower() for x in q)]
+        hit = [s for s in ses if s["state"] == state and all(x in (s["name"] + " " + s["cwd"] + " " + (s["acct"] if s["acct"] != "main" else "") + " " + s.get("place", "")).lower() for x in q)]
         if hit:
             out += [([("", PLAIN)], None), ([(head, BOLD), ("  %d" % len(hit), DIM)], None)]
             out += [(session_row(s, w, tick), s) for s in sorted(hit, key=lambda s: (natural(s["name"]) if state != "saved" else [], -s["t"]))]
@@ -240,8 +339,9 @@ class Screen:
             if x >= w - 1 or y >= h:
                 break
             # the chosen line is one solid band: dim or coloured text would be hard to read there
-            self.scr.addnstr(y, x, text, w - 1 - x, extra if chosen else self.attr[style])
-            x += len(text)
+            text = cut(text, w - 1 - x) if wide(text) > w - 1 - x else text
+            self.scr.addstr(y, x, text, extra if chosen else self.attr[style])
+            x += wide(text)
 
     def draw(self, top, body, at, foot):
         """top stays, body scrolls so that line `at` shows, foot is the last line"""
@@ -311,29 +411,57 @@ def choose(sc, top, body, foot, on_key=None, tick=None):
             return None
 
 
-def command(s, acct):
+def command(cloud, s, acct, login=False):
     # an open session keeps running where it is, so the new account gets a copy: two programs must not write one conversation
-    return [TOOL, acct, "--resume", s["id"]] + (["--fork-session"] if s["state"] != "saved" else []), s["cwd"]
+    rest = [acct, "--resume", s["id"]] + (["--fork-session"] if s["state"] != "saved" else [])
+    if s.get("place"):
+        tool = "$HOME/.local/bin/claude-as "
+        line = "cd %s; " % shlex.quote(s["cwd"]) + (tool + acct + " auth login && " if login else "") + tool + " ".join(rest)
+        return cloud.argv("tty", s["place"], line), HOME
+    if login:
+        t = shlex.quote(TOOL)
+        return ["/bin/sh", "-c", "%s %s auth login && exec %s %s" % (t, acct, t, " ".join(rest))], s["cwd"]
+    return [TOOL] + rest, s["cwd"]
+
+
+def ask(sc, head, taken):
+    """a short name for a new account, or None"""
+    text = ""
+    while True:
+        ok = bool(NAME.match(text)) and text not in taken
+        note = "" if ok or not text else "This name is taken." if text in taken else "Letters, digits, - and _ only."
+        sc.draw(head() + [[("", PLAIN)], [("NAME FOR THE NEW ACCOUNT", BOLD)], [(text, PLAIN), ("▏", BLUE)], [(note or "For example: work", AMBER if note else DIM)]],
+                [], None, footer([("↵", "sign in"), ("esc", "back")]))
+        k = sc.scr.getch()
+        if k == 27:
+            return None
+        if k in (10, 13, curses.KEY_ENTER) and ok:
+            return text
+        if k in (127, 8, curses.KEY_BACKSPACE):
+            text = text[:-1]
+        elif 32 < k < 127 and len(text) < 20:
+            text += chr(k)
 
 
 def panel(scr):
-    sc = Screen(scr)
+    sc, cloud = Screen(scr), Cloud()
     st = {"acc": accounts(), "ses": sessions(), "t": time.time(), "q": "", "typing": False}
 
     def refresh(force=False):
+        cloud.refresh(force)
         if force or time.time() - st["t"] > 10:
             st.update(acc=accounts(), ses=sessions(), t=time.time())
 
     def top():
         w = sc.width()
-        rows = [[("", PLAIN)], [("ACCOUNTS", BOLD)]] + [account_row(a, w) for a in st["acc"]]
+        rows = [[("", PLAIN)], [("ACCOUNTS", BOLD)]] + [account_row(a, w, roomiest(st["acc"])) for a in st["acc"]]
         if st["typing"] or st["q"]:
             rows += [[("", PLAIN)], [("/ ", BOLD), (st["q"], PLAIN), ("▏" if st["typing"] else "", BLUE)]]
         return rows
 
     def body(n):
         refresh()
-        return lines(st["ses"], st["q"], sc.width(), n)
+        return lines(st["ses"] + cloud.sessions(), st["q"], sc.width(), n)
 
     def on_key(k):
         if st["typing"]:
@@ -359,7 +487,7 @@ def panel(scr):
         return True
 
     def foot():
-        return footer([("↵", "done"), ("esc", "clear")] if st["typing"] else KEYS)
+        return footer([("↵", "done"), ("esc", "clear")] if st["typing"] else KEYS) + ([("reading cloud…", DIM)] if cloud.busy else [])
 
     while True:
         s = choose(sc, top, body, foot, on_key, True)
@@ -369,23 +497,37 @@ def panel(scr):
 
         def head():
             w = sc.width()
-            return [[("", PLAIN)], [("CONTINUE", BOLD)], [(cut(s["name"], w), PLAIN)], [(cut(note, w), DIM)], [("", PLAIN)], [("WITH ACCOUNT", BOLD)]]
+            return [[("", PLAIN)], [("CONTINUE", BOLD)], [(cut(s["name"], w), PLAIN)], [(cut(note, w), DIM)]]
+
+        def here():
+            return cloud.data[s["place"]]["accounts"] if s.get("place") in cloud.data else st["acc"]
 
         def options(n):
             refresh()
-            return [(account_row(a, sc.width()), a) for a in st["acc"]]
+            acc = sorted(here(), key=used)
+            title = "WITH ACCOUNT" + (" ON " + s["place"].upper() if s.get("place") else "")
+            return [([("", PLAIN)], None), ([(title, BOLD)], None)] + [(account_row(a, sc.width(), roomiest(acc)), a) for a in acc] + [
+                ([("+ ", GREEN), ("Sign in with another account", PLAIN)], {"id": "+"})]
 
-        a = choose(sc, head, options, lambda: footer([("↵", "start"), ("esc", "back")]))
-        if a is not None:
-            return command(s, a["id"])
+        while True:
+            a = choose(sc, head, options, lambda: footer([("↵", "start"), ("esc", "back")]))
+            if a is None:
+                break
+            if a["id"] != "+":
+                return command(cloud, s, a["id"], not a["in"] and a["id"] != "main")
+            name = ask(sc, head, [x["id"] for x in here()])
+            if name:
+                return command(cloud, s, name, True)
 
 
 def main():
     locale.setlocale(locale.LC_ALL, "")
     if "--record" in sys.argv:
         return record()
+    if "--json" in sys.argv:
+        return print(json.dumps({"accounts": accounts(), "sessions": sessions(20)}))
     if "--once" in sys.argv:
-        rows = [[("ACCOUNTS", BOLD)]] + [account_row(a, 96) for a in accounts()] + [r for r, _ in lines(sessions(), "", 96)]
+        rows = [[("ACCOUNTS", BOLD)]] + [account_row(a, 96, roomiest(accounts())) for a in accounts()] + [r for r, _ in lines(sessions(), "", 96)]
         print("\n".join("".join(t for t, _ in r).rstrip() for r in rows))
         return
     os.environ.setdefault("ESCDELAY", "25")

@@ -37,6 +37,21 @@ end
 
 local function with(argv, last) local t = {}; for i, v in ipairs(argv) do t[i] = v end; t[#t + 1] = last; return t end
 
+local function json_list(t)
+  local out = {}
+  for i, v in ipairs(t) do
+    out[i] = '"' .. v:gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"'
+  end
+  return "[" .. table.concat(out, ",") .. "]"
+end
+
+-- the panel shows the cloud's sessions too; "{name}" stands for the machine
+local function panel_command()
+  if not M.cloud then return { M.panel_bin } end
+  return { "/usr/bin/env", "CLAUDE_PANEL_CLOUD={\"list\":" .. json_list(M.cloud.list) .. ",\"ssh\":" .. json_list(M.cloud.ssh("{name}", false)) ..
+    ",\"tty\":" .. json_list(M.cloud.ssh("{name}", true)) .. "}", M.panel_bin }
+end
+
 local function places()
   local items = { { id = "local", title = "This computer" } }
   if M.cloud then
@@ -112,7 +127,7 @@ function M.setup(opts)
     run = function(ctx) return start(ctx, "local", local_dir(ctx), "here", "Claude") end }
   rex.action{ name = "claude_panel", title = "Claude: subscriptions and sessions", category = "Claude", keywords = "limits usage account switch panel",
     description = "Show every account's limits and continue a session with another account.",
-    run = function(ctx) return open_right(ctx, { M.panel_bin }, "Claude accounts", os.getenv("HOME")) end }
+    run = function(ctx) return open_right(ctx, panel_command(), "Claude accounts", os.getenv("HOME")) end }
   if M.key then rex.bind(M.key, "claude_account") end
   if M.here_key then rex.bind(M.here_key, "claude_here") end
   if M.panel_key then rex.bind(M.panel_key, "claude_panel") end
