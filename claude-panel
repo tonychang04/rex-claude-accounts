@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""claude-panel: your Claude subscriptions with their limits, and your sessions. Pick a session, pick an account,
+and it continues there. Needs claude-as next to it. It reads names, limits and session lists, never a login.
+
+  claude-panel            the panel (arrow keys or j/k, Enter, r to refresh, q to close)
+  claude-panel --once     print it once and exit
+  claude-panel --record   for your Claude Code status line: saves the limits it is given on stdin, prints nothing
+"""
+import curses, glob, json, os, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+MAIN = HOME + "/.claude"
+ROOT = os.environ.get("CLAUDE_ACCOUNTS_DIR", HOME + "/.claude-accounts")
+USAGE = os.environ.get("CLAUDE_USAGE_DIR", MAIN + "/usage")
+TOOL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-as")
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def record():
+    d = json.load(sys.stdin)
+    sid, lim = d.get("session_id"), d.get("rate_limits") or {}
+    if not sid or "/" in sid or not (lim.get("five_hour") or lim.get("seven_day")):
+        return
+    os.makedirs(USAGE, exist_ok=True)
+    acct = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")) or "default"
+    tmp = "%s/%s.tmp" % (USAGE, sid)
+    with open(tmp, "w") as f:
+        json.dump({"t": int(time.time()), "acct": acct, "session_id": sid,
+                   "five": lim.get("five_hour"), "week": lim.get("seven_day")}, f)
+    os.replace(tmp, "%s/%s.json" % (USAGE, sid))
+
+
+def accounts():
+    """[(name, five, week, age in seconds or None)], the normal login first. The newest reading of each account counts."""
+    new = {}
+    for p in glob.glob(USAGE + "/*.json"):
+        d = load(p)
+        if d and (d.get("five") or d.get("week")) and d.get("t", 0) > new.get(d.get("acct"), {}).get("t", 0):
+            new[d.get("acct")] = d
+    names = sorted(os.path.basename(p.rstrip("/")) for p in glob.glob(ROOT + "/*/"))
+    now, out = time.time(), []
+    for n in ["main"] + names:
+        d = new.get("default" if n == "main" else n)
+        out.append((n, left(d, "five", now), left(d, "week", now), now - d["t"] if d else None))
+    return out
+
+
+def left(d, key, now):
+    """'60% used, new in 3d', or 'new' when the window has ended since the reading."""
+    w = (d or {}).get(key)
+    if not w or w.get("used_percentage") is None:
+        return "?"
+    end = w.get("resets_at") or 0
+    if end and end < now:
+        return "new"
+    return "%d%% used%s" % (w["used_percentage"], ", new in " + span(end - now) if end else "")
+
+
+def span(s):
+    s = int(s)
+    return "%dd" % (s // 86400) if s >= 172800 else "%dh" % (s // 3600) if s >= 7200 else "%dm" % (s // 60)
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def sessions(limit=60):
+    """Open sessions first, then the newest saved conversations."""
+    seen, out = set(), []
+    for root, acct in [(MAIN, "main")] + [(p.rstrip("/"), os.path.basename(p.rstrip("/"))) for p in glob.glob(ROOT + "/*/")]:
+        for p in glob.glob(root + "/sessions/*.json"):
+            d = load(p)
+            if d and d.get("sessionId") and d["sessionId"] not in seen and alive(d.get("pid")):
+                seen.add(d["sessionId"])
+                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": d.get("name") or "", "acct": acct,
+                            "open": True, "t": (d.get("updatedAt") or 0) / 1000.0})
+    out.sort(key=lambda s: -s["t"])
+    files = []
+    for p in glob.glob(MAIN + "/projects/*/*.jsonl"):
+        try:
+            files.append((os.path.getmtime(p), p))
+        except OSError:
+            pass
+    for t, p in sorted(files, reverse=True)[:limit]:
+        sid = os.path.basename(p)[:-6]
+        if sid in seen:
+            continue
+        cwd, name = head(p)
+        if cwd:
+            seen.add(sid)
+            out.append({"id": sid, "cwd": cwd, "name": name, "acct": "", "open": False, "t": t})
+    return out[:limit]
+
+
+def head(path):
+    """folder and first words of a saved conversation, from its first 200 KB"""
+    cwd = name = ""
+    try:
+        with open(path, "rb") as f:
+            lines = f.read(200000).split(b"\n")
+    except OSError:
+        return "", ""
+    for raw in lines:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        cwd = cwd or d.get("cwd") or ""
+        if d.get("type") == "user" and not d.get("isMeta") and not name:
+            c = (d.get("message") or {}).get("content")
+            if isinstance(c, list):
+                c = next((b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text"), "")
+            if isinstance(c, str) and not c.lstrip().startswith("<"):
+                name = " ".join(c.split())
+        if cwd and name:
+            break
+    return cwd, name
+
+
+def short(cwd):
+    return "~" + cwd[len(HOME):] if cwd.startswith(HOME) else cwd
+
+
+def account_row(a):
+    name = "normal login" if a[0] == "main" else a[0]
+    if a[3] is None:
+        return "%-20s no reading yet" % name
+    return "%-20s 5 h: %-22s week: %-22s (%s ago)" % (name, a[1], a[2], span(a[3]))
+
+
+def session_row(s):
+    mark = "open" if s["open"] else span(time.time() - s["t"])
+    return "%-5s %-24s %s" % (mark, short(s["cwd"])[-24:], s["name"] or s["id"][:8])
+
+
+def command(s, acct):
+    # an open session keeps running where it is, so the new account gets a copy; two programs must not write one conversation
+    argv = [TOOL, acct, "--resume", s["id"]] + (["--fork-session"] if s["open"] else [])
+    return argv, s["cwd"]
+
+
+def pick(scr, title, rows, top):
+    """index of the chosen row; None: back; -1: refresh"""
+    at = first = 0
+    while True:
+        scr.erase()
+        h, w = scr.getmaxyx()
+        y = 0
+        for line in top + [title]:
+            if y < h - 1:
+                scr.addnstr(y, 0, line, w - 1, curses.A_BOLD if line == title else curses.A_NORMAL)
+                y += 1
+        room = max(1, h - y - 1)
+        first = min(max(first, at - room + 1), at)
+        for i in range(first, min(len(rows), first + room)):
+            if y < h:
+                scr.addnstr(y, 0, ("> " if i == at else "  ") + rows[i], w - 1, curses.A_REVERSE if i == at else curses.A_NORMAL)
+                y += 1
+        scr.refresh()
+        k = scr.getch()
+        if k in (curses.KEY_DOWN, ord("j")):
+            at = min(at + 1, max(0, len(rows) - 1))
+        elif k in (curses.KEY_UP, ord("k")):
+            at = max(at - 1, 0)
+        elif k in (10, 13, curses.KEY_ENTER) and rows:
+            return at
+        elif k == ord("r"):
+            return -1
+        elif k in (27, ord("q")):
+            return None
+
+
+def panel(scr):
+    curses.curs_set(0)
+    while True:
+        acc, ses = accounts(), sessions()
+        top = ["SUBSCRIPTIONS"] + ["  " + account_row(a) for a in acc] + [""]
+        i = pick(scr, "SESSIONS  Enter: continue with another account, r: refresh, q: close", [session_row(s) for s in ses], top)
+        if i is None:
+            return None
+        if i < 0:
+            continue
+        s = ses[i]
+        what = "a copy continues, the open one stays" if s["open"] else "it continues where it stopped"
+        j = pick(scr, "Which account?  (%s; q: back)" % what, [account_row(a) for a in acc], [session_row(s), ""])
+        if j is not None and j >= 0:
+            return command(s, acc[j][0])
+
+
+def main():
+    if "--record" in sys.argv:
+        return record()
+    if "--once" in sys.argv:
+        print("\n".join(["SUBSCRIPTIONS"] + [account_row(a) for a in accounts()] + ["", "SESSIONS"] + [session_row(s) for s in sessions(20)]))
+        return
+    chosen = curses.wrapper(panel)
+    if chosen:
+        argv, cwd = chosen
+        os.chdir(cwd if os.path.isdir(cwd) else HOME)
+        os.execv(argv[0], argv)
+
+
+if __name__ == "__main__":
+    main()

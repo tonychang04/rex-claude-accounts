@@ -1,0 +1,47 @@
+#!/bin/bash
+# claude-as NAME [claude arguments]: start Claude Code with the account saved under NAME. You choose; it never switches by itself.
+#   claude-as list              the saved accounts, who is signed in, and which one is bound here
+#   claude-as work              start with "work" (the first time: sign in with /login)
+#   claude-as work --continue   continue the last conversation in this folder with another account
+#   claude-as bind work         always use "work" in this folder and below; bind main: this machine's normal login
+#   claude-as here [arguments]  start with the account bound here
+# Each account has its own folder and login; settings, skills and past conversations are shared with ~/.claude.
+set -eu
+PATH="$HOME/.local/bin:$PATH"   # commands over ssh often start without it
+root="${CLAUDE_ACCOUNTS_DIR:-$HOME/.claude-accounts}"; main="$HOME/.claude"; binds="${CLAUDE_BINDS:-$HOME/.config/claude-as/bindings}"
+who() { env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR="$1" claude auth status 2>/dev/null | sed -n 's/.*"email": *"\([^"]*\)".*/\1/p'; }
+bound() { # the nearest folder at or above this one with a binding
+  local d=$PWD n
+  while :; do
+    if [ -f "$binds" ]; then n=$(awk -F'\t' -v d="$d" '$1==d{v=$2} END{print v}' "$binds"); if [ -n "$n" ]; then echo "$n"; return; fi; fi
+    [ "$d" = / ] && return; d=$(dirname "$d")
+  done
+}
+good() { case "$1" in ''|*[!A-Za-z0-9_-]*|-*) echo "Use only letters, digits, - and _ in the name."; exit 1;; esac; }
+[ $# -ge 1 ] || { sed -n '2,8p' "$0" | cut -c3-; exit 1; }
+case "$1" in
+  list)
+    b=$(bound)
+    for d in "$root"/*/; do
+      [ -d "$d" ] || continue; d=${d%/}; n=$(basename "$d"); e=$(who "$d"); m=""; if [ "$n" = "$b" ]; then m=" (bound here)"; fi
+      echo "$n: ${e:-not signed in}$m"
+    done; exit 0;;
+  bind)
+    good "${2:-}"; [ "$2" = main ] || [ -d "$root/$2" ] || { echo "There is no account named $2."; exit 1; }
+    mkdir -p "$(dirname "$binds")"; touch "$binds"; t=$(mktemp "$binds.XXXXXX")
+    awk -F'\t' -v d="$PWD" '$1!=d' "$binds" > "$t"; printf '%s\t%s\n' "$PWD" "$2" >> "$t"; mv "$t" "$binds"
+    echo "Claude uses $2 in $PWD from now on (claude-as here)."; exit 0;;
+  here) shift; name=$(bound); name=${name:-main};;
+  *) name=$1; shift;;
+esac
+unset CLAUDE_CODE_OAUTH_TOKEN   # it would win over the chosen account
+if [ "$name" = main ]; then unset CLAUDE_CONFIG_DIR; exec claude "$@"; fi
+good "$name"; dir="$root/$name"
+if [ ! -d "$dir" ]; then   # a new account; existing account folders are left as they are
+  umask 077; mkdir -p "$dir" "$main/projects"
+  for f in projects settings.json CLAUDE.md rules skills plugins agents commands; do
+    if [ -e "$main/$f" ]; then ln -s "$main/$f" "$dir/$f"; fi
+  done
+fi
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+export CLAUDE_CONFIG_DIR="$dir"; exec claude "$@"
