@@ -2,18 +2,22 @@
 """claude-panel: your Claude subscriptions with their limits, and your sessions. Pick a session, pick an account,
 and it continues there. Needs claude-as next to it. It reads names, limits and session lists, never a login.
 
-  claude-panel            the panel (arrow keys or j/k, Enter, r to refresh, q to close)
+  claude-panel            the panel: arrows or j/k, Enter, / to search, r to refresh, q to close; the mouse works too
   claude-panel --once     print it once and exit
   claude-panel --record   for your Claude Code status line: saves the limits it is given on stdin, prints nothing
 """
-import curses, glob, json, os, subprocess, sys, time
+import curses, glob, json, locale, os, re, sys, time
 
 HOME = os.path.expanduser("~")
 MAIN = HOME + "/.claude"
 ROOT = os.environ.get("CLAUDE_ACCOUNTS_DIR", HOME + "/.claude-accounts")
 USAGE = os.environ.get("CLAUDE_USAGE_DIR", MAIN + "/usage")
 TOOL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-as")
+PLAIN, DIM, BOLD, GREEN, AMBER, RED, BLUE = range(7)
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
+
+# ---------------------------------------------------------------- data
 
 def load(path):
     try:
@@ -38,35 +42,30 @@ def record():
     os.replace(tmp, "%s/%s.json" % (USAGE, sid))
 
 
+def readings():
+    return [d for d in (load(p) for p in glob.glob(USAGE + "/*.json")) if d]
+
+
+def window(d, key, now):
+    """(percent used or None, seconds until it starts again or None); a window that has ended counts as 0 used"""
+    w = (d or {}).get(key) or {}
+    p, end = w.get("used_percentage"), w.get("resets_at") or 0
+    if p is None:
+        return None, None
+    return (0, None) if end and end < now else (float(p), end - now if end else None)
+
+
 def accounts():
-    """[(name, five, week, age in seconds or None)], the normal login first. The newest reading of each account counts."""
-    new = {}
-    for p in glob.glob(USAGE + "/*.json"):
-        d = load(p)
-        if d and (d.get("five") or d.get("week")) and d.get("t", 0) > new.get(d.get("acct"), {}).get("t", 0):
+    now, new = time.time(), {}
+    for d in readings():
+        if (d.get("five") or d.get("week")) and d.get("t", 0) > new.get(d.get("acct"), {}).get("t", 0):
             new[d.get("acct")] = d
-    names = sorted(os.path.basename(p.rstrip("/")) for p in glob.glob(ROOT + "/*/"))
-    now, out = time.time(), []
-    for n in ["main"] + names:
+    out = []
+    for n in ["main"] + sorted(os.path.basename(p.rstrip("/")) for p in glob.glob(ROOT + "/*/")):
         d = new.get("default" if n == "main" else n)
-        out.append((n, left(d, "five", now), left(d, "week", now), now - d["t"] if d else None))
+        out.append({"id": n, "name": "normal login" if n == "main" else n, "five": window(d, "five", now),
+                    "week": window(d, "week", now), "age": now - d["t"] if d else None})
     return out
-
-
-def left(d, key, now):
-    """'60% used, new in 3d', or 'new' when the window has ended since the reading."""
-    w = (d or {}).get(key)
-    if not w or w.get("used_percentage") is None:
-        return "?"
-    end = w.get("resets_at") or 0
-    if end and end < now:
-        return "new"
-    return "%d%% used%s" % (w["used_percentage"], ", new in " + span(end - now) if end else "")
-
-
-def span(s):
-    s = int(s)
-    return "%dd" % (s // 86400) if s >= 172800 else "%dh" % (s // 3600) if s >= 7200 else "%dm" % (s // 60)
 
 
 def alive(pid):
@@ -77,17 +76,18 @@ def alive(pid):
         return False
 
 
-def sessions(limit=60):
-    """Open sessions first, then the newest saved conversations."""
+def sessions(limit=80):
+    """open sessions, then saved conversations that have a title, newest first"""
+    acct_of = {d.get("session_id"): d.get("acct") for d in readings()}
     seen, out = set(), []
     for root, acct in [(MAIN, "main")] + [(p.rstrip("/"), os.path.basename(p.rstrip("/"))) for p in glob.glob(ROOT + "/*/")]:
         for p in glob.glob(root + "/sessions/*.json"):
             d = load(p)
             if d and d.get("sessionId") and d["sessionId"] not in seen and alive(d.get("pid")):
                 seen.add(d["sessionId"])
-                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": d.get("name") or "", "acct": acct,
-                            "open": True, "t": (d.get("updatedAt") or 0) / 1000.0})
-    out.sort(key=lambda s: -s["t"])
+                state = {"busy": "work", "waiting": "wait", "shell": "back"}.get(d.get("status"), "idle")
+                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": d.get("name") or "Untitled", "acct": acct,
+                            "state": state, "t": (d.get("statusUpdatedAt") or d.get("updatedAt") or 0) / 1000.0})
     files = []
     for p in glob.glob(MAIN + "/projects/*/*.jsonl"):
         try:
@@ -98,116 +98,297 @@ def sessions(limit=60):
         sid = os.path.basename(p)[:-6]
         if sid in seen:
             continue
-        cwd, name = head(p)
-        if cwd:
+        cwd, name = title(p)
+        if cwd and name:
             seen.add(sid)
-            out.append({"id": sid, "cwd": cwd, "name": name, "acct": "", "open": False, "t": t})
-    return out[:limit]
+            a = acct_of.get(sid) or ""
+            out.append({"id": sid, "cwd": cwd, "name": name, "acct": "main" if a == "default" else a, "state": "saved", "t": t})
+    return out
 
 
-def head(path):
-    """folder and first words of a saved conversation, from its first 200 KB"""
-    cwd = name = ""
+_titles = {}
+
+
+def title(path):
+    """folder and title of a saved conversation: your own title, else Claude's, else the first words"""
     try:
+        key = (path, os.path.getmtime(path))
+        if key in _titles:
+            return _titles[key]
         with open(path, "rb") as f:
-            lines = f.read(200000).split(b"\n")
+            head = f.read(120000)
+            f.seek(max(0, os.path.getsize(path) - 120000))
+            raw = head.split(b"\n") + f.read().split(b"\n")
     except OSError:
         return "", ""
-    for raw in lines:
+    cwd = own = auto = first = ""
+    for line in raw:
         try:
-            d = json.loads(raw)
+            d = json.loads(line)
         except ValueError:
             continue
         if not isinstance(d, dict):
             continue
         cwd = cwd or d.get("cwd") or ""
-        if d.get("type") == "user" and not d.get("isMeta") and not name:
+        kind = d.get("type")
+        if kind == "custom-title":
+            own = d.get("customTitle") or own
+        elif kind == "ai-title":
+            auto = d.get("aiTitle") or auto
+        elif kind == "user" and not d.get("isMeta") and not first:
             c = (d.get("message") or {}).get("content")
             if isinstance(c, list):
                 c = next((b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text"), "")
             if isinstance(c, str) and not c.lstrip().startswith("<"):
-                name = " ".join(c.split())
-        if cwd and name:
-            break
-    return cwd, name
+                first = c
+    _titles[key] = (cwd, " ".join((own or auto or first).split()))
+    return _titles[key]
 
 
-def short(cwd):
-    return "~" + cwd[len(HOME):] if cwd.startswith(HOME) else cwd
+# ---------------------------------------------------------------- rows: a row is a list of (text, style)
+
+def span(s):
+    s = int(s)
+    return "%dd" % (s // 86400) if s >= 172800 else "%dh" % (s // 3600) if s >= 7200 else "%dm" % max(1, s // 60)
 
 
-def account_row(a):
-    name = "normal login" if a[0] == "main" else a[0]
-    if a[3] is None:
-        return "%-20s no reading yet" % name
-    return "%-20s 5 h: %-22s week: %-22s (%s ago)" % (name, a[1], a[2], span(a[3]))
+def cut(s, n):
+    return s if len(s) <= n else s[:max(0, n - 1)].rstrip() + "…"
 
 
-def session_row(s):
-    mark = "open" if s["open"] else span(time.time() - s["t"])
-    return "%-5s %-24s %s" % (mark, short(s["cwd"])[-24:], s["name"] or s["id"][:8])
+def tone(p):
+    return RED if p >= 95 else AMBER if p >= 80 else GREEN
+
+
+def bar(p, n):
+    full = min(n, int(round(p / 100.0 * n)))
+    if p > 0 and full == 0:
+        full = 1
+    return [("━" * full, tone(p)), ("━" * (n - full), DIM)]
+
+
+def meter(label, w, n):
+    p, left = w
+    if p is None:
+        return [(label + " ", DIM), ("━" * n, DIM), ("    –      ", DIM)]
+    return [(label + " ", DIM)] + bar(p, n) + [(" %3d%%" % p, tone(p) if p >= 80 else PLAIN), (("  " + span(left) if left else "").ljust(6), DIM)]
+
+
+def account_row(a, w):
+    name = cut(a["name"], 20).ljust(21)
+    if a["age"] is None:
+        return [(name, PLAIN), ("no reading yet, shows after its first answer" if w >= 68 else "no reading yet", DIM)]
+    n = max(4, min(14, (w - 21 - 36) // 2))
+    row = [(name, PLAIN)] + meter("5h", a["five"], n) + meter("week", a["week"], n)
+    if a["age"] > 3600 and w >= 21 + 36 + 2 * n + 8:
+        row.append(("%s old" % span(a["age"]), DIM))
+    return row
+
+
+def session_row(s, w, tick=0):
+    mark = {"work": (SPIN[tick % len(SPIN)], BLUE), "wait": ("?", AMBER), "back": ("◐", BLUE), "idle": ("●", GREEN), "saved": ("○", DIM)}[s["state"]]
+    where = "~" if s["cwd"].rstrip("/") == HOME else os.path.basename(s["cwd"].rstrip("/")) or "/"
+    acct = "" if s["acct"] in ("", "main") else s["acct"]
+    right = "  ".join(x for x in (cut(acct, 18), cut(where, 18) if w >= 60 else "", span(time.time() - s["t"]).rjust(3)) if x)
+    room = max(8, w - len(right) - 4)
+    return [mark, (" ", PLAIN), (cut(s["name"], room).ljust(room), DIM if s["state"] == "saved" else PLAIN), ("  " + right, DIM)]
+
+
+GROUPS = [("wait", "NEEDS YOU"), ("work", "WORKING"), ("back", "RUNNING A JOB"), ("idle", "READY"), ("saved", "EARLIER")]
+
+
+def natural(s):
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s.lower())]
+
+
+def lines(ses, query, w, tick=0):
+    """[(row, session or None)] grouped by state; the search looks at title, folder and account"""
+    q, out = query.lower().split(), []
+    for state, head in GROUPS:
+        hit = [s for s in ses if s["state"] == state and all(x in (s["name"] + " " + s["cwd"] + " " + (s["acct"] if s["acct"] != "main" else "")).lower() for x in q)]
+        if hit:
+            out += [([("", PLAIN)], None), ([(head, BOLD), ("  %d" % len(hit), DIM)], None)]
+            out += [(session_row(s, w, tick), s) for s in sorted(hit, key=lambda s: (natural(s["name"]) if state != "saved" else [], -s["t"]))]
+    return out or [([("", PLAIN)], None), ([("Nothing matches." if q else "No sessions yet.", DIM)], None)]
+
+
+# ---------------------------------------------------------------- screen
+
+class Screen:
+    def __init__(self, scr):
+        self.scr, self.first, self.rows = scr, 0, {}
+        self.attr = {PLAIN: 0, DIM: curses.A_DIM, BOLD: curses.A_BOLD}
+        curses.use_default_colors()
+        for i, (style, color) in enumerate(((GREEN, curses.COLOR_GREEN), (AMBER, curses.COLOR_YELLOW), (RED, curses.COLOR_RED), (BLUE, curses.COLOR_BLUE)), 1):
+            curses.init_pair(i, color, -1)
+            self.attr[style] = curses.color_pair(i)
+        for call in (lambda: curses.curs_set(0), lambda: curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)):
+            try:
+                call()
+            except curses.error:
+                pass
+
+    def width(self):
+        return max(20, self.scr.getmaxyx()[1] - 4)
+
+    def put(self, y, row, chosen=False):
+        h, w = self.scr.getmaxyx()
+        x, extra = 2, curses.A_REVERSE if chosen else 0
+        if chosen:
+            self.scr.addnstr(y, 1, " " * (w - 2), w - 2, extra)
+        for text, style in row:
+            if x >= w - 1 or y >= h:
+                break
+            # the chosen line is one solid band: dim or coloured text would be hard to read there
+            self.scr.addnstr(y, x, text, w - 1 - x, extra if chosen else self.attr[style])
+            x += len(text)
+
+    def draw(self, top, body, at, foot):
+        """top stays, body scrolls so that line `at` shows, foot is the last line"""
+        self.scr.erase()
+        h = self.scr.getmaxyx()[0]
+        for y, row in enumerate(top[:h - 1]):
+            self.put(y, row)
+        start, self.rows = len(top), {}
+        room = max(1, h - start - 2)
+        if at is not None:
+            lead = 2 if at >= 2 and body[at - 1][1] is None else 0   # keep a group's heading with its first line
+            self.first = max(0, min(max(self.first, at - room + 1), at - lead))
+        self.first = min(self.first, max(0, len(body) - room))
+        for i in range(self.first, min(len(body), self.first + room)):
+            y = start + i - self.first
+            if y < h - 1:
+                self.put(y, body[i][0], i == at)
+                self.rows[y] = i
+        if h > start + 2:
+            self.put(h - 1, foot)
+        self.scr.refresh()
+
+
+KEYS = [("↵", "continue"), ("/", "search"), ("r", "refresh"), ("q", "close")]
+
+
+def footer(keys):
+    row = []
+    for k, what in keys:
+        row += [(k, BOLD), (" " + what + "    ", DIM)]
+    return row
+
+
+def choose(sc, top, body, foot, on_key=None, tick=None):
+    """the picked entry's value; None: back. body(): [(row, value or None)]"""
+    want, sc.first, n = None, 0, 0
+    sc.scr.timeout(250 if tick else 1000)
+    while True:
+        items = body(n)
+        spots = [i for i, x in enumerate(items) if x[1] is not None]
+        ids = [items[i][1]["id"] for i in spots]
+        k = ids.index(want) if want in ids else 0
+        want = ids[k] if ids else None
+        sc.draw(top(), items, spots[k] if spots else None, foot())
+        key = sc.scr.getch()
+        n += 1
+        if key == curses.KEY_MOUSE:
+            try:
+                y = curses.getmouse()[2]
+            except curses.error:
+                continue
+            i = sc.rows.get(y)
+            if i in spots:
+                if spots.index(i) == k:
+                    return items[i][1]
+                want = items[i][1]["id"]
+            continue
+        if on_key and on_key(key):
+            continue
+        if key in (curses.KEY_DOWN, ord("j")) and ids:
+            want = ids[min(k + 1, len(ids) - 1)]
+        elif key in (curses.KEY_UP, ord("k")) and ids:
+            want = ids[max(k - 1, 0)]
+        elif key in (10, 13, curses.KEY_ENTER) and spots:
+            return items[spots[k]][1]
+        elif key in (27, ord("q")):
+            return None
 
 
 def command(s, acct):
-    # an open session keeps running where it is, so the new account gets a copy; two programs must not write one conversation
-    argv = [TOOL, acct, "--resume", s["id"]] + (["--fork-session"] if s["open"] else [])
-    return argv, s["cwd"]
-
-
-def pick(scr, title, rows, top):
-    """index of the chosen row; None: back; -1: refresh"""
-    at = first = 0
-    while True:
-        scr.erase()
-        h, w = scr.getmaxyx()
-        y = 0
-        for line in top + [title]:
-            if y < h - 1:
-                scr.addnstr(y, 0, line, w - 1, curses.A_BOLD if line == title else curses.A_NORMAL)
-                y += 1
-        room = max(1, h - y - 1)
-        first = min(max(first, at - room + 1), at)
-        for i in range(first, min(len(rows), first + room)):
-            if y < h:
-                scr.addnstr(y, 0, ("> " if i == at else "  ") + rows[i], w - 1, curses.A_REVERSE if i == at else curses.A_NORMAL)
-                y += 1
-        scr.refresh()
-        k = scr.getch()
-        if k in (curses.KEY_DOWN, ord("j")):
-            at = min(at + 1, max(0, len(rows) - 1))
-        elif k in (curses.KEY_UP, ord("k")):
-            at = max(at - 1, 0)
-        elif k in (10, 13, curses.KEY_ENTER) and rows:
-            return at
-        elif k == ord("r"):
-            return -1
-        elif k in (27, ord("q")):
-            return None
+    # an open session keeps running where it is, so the new account gets a copy: two programs must not write one conversation
+    return [TOOL, acct, "--resume", s["id"]] + (["--fork-session"] if s["state"] != "saved" else []), s["cwd"]
 
 
 def panel(scr):
-    curses.curs_set(0)
+    sc = Screen(scr)
+    st = {"acc": accounts(), "ses": sessions(), "t": time.time(), "q": "", "typing": False}
+
+    def refresh(force=False):
+        if force or time.time() - st["t"] > 10:
+            st.update(acc=accounts(), ses=sessions(), t=time.time())
+
+    def top():
+        w = sc.width()
+        rows = [[("", PLAIN)], [("ACCOUNTS", BOLD)]] + [account_row(a, w) for a in st["acc"]]
+        if st["typing"] or st["q"]:
+            rows += [[("", PLAIN)], [("/ ", BOLD), (st["q"], PLAIN), ("▏" if st["typing"] else "", BLUE)]]
+        return rows
+
+    def body(n):
+        refresh()
+        return lines(st["ses"], st["q"], sc.width(), n)
+
+    def on_key(k):
+        if st["typing"]:
+            if k in (27,):
+                st.update(q="", typing=False)
+            elif k in (10, 13, curses.KEY_ENTER):
+                st["typing"] = False
+            elif k in (127, 8, curses.KEY_BACKSPACE):
+                st["q"] = st["q"][:-1]
+            elif 32 <= k < 127:
+                st["q"] += chr(k)
+            else:
+                return False
+            return True
+        if k == ord("/"):
+            st["typing"] = True
+        elif k == ord("r"):
+            refresh(True)
+        elif k == 27 and st["q"]:
+            st["q"] = ""
+        else:
+            return False
+        return True
+
+    def foot():
+        return footer([("↵", "done"), ("esc", "clear")] if st["typing"] else KEYS)
+
     while True:
-        acc, ses = accounts(), sessions()
-        top = ["SUBSCRIPTIONS"] + ["  " + account_row(a) for a in acc] + [""]
-        i = pick(scr, "SESSIONS  Enter: continue with another account, r: refresh, q: close", [session_row(s) for s in ses], top)
-        if i is None:
+        s = choose(sc, top, body, foot, on_key, True)
+        if s is None:
             return None
-        if i < 0:
-            continue
-        s = ses[i]
-        what = "a copy continues, the open one stays" if s["open"] else "it continues where it stopped"
-        j = pick(scr, "Which account?  (%s; q: back)" % what, [account_row(a) for a in acc], [session_row(s), ""])
-        if j is not None and j >= 0:
-            return command(s, acc[j][0])
+        note = "It continues where it stopped." if s["state"] == "saved" else "A copy continues with the account. The open session stays as it is."
+
+        def head():
+            w = sc.width()
+            return [[("", PLAIN)], [("CONTINUE", BOLD)], [(cut(s["name"], w), PLAIN)], [(cut(note, w), DIM)], [("", PLAIN)], [("WITH ACCOUNT", BOLD)]]
+
+        def options(n):
+            refresh()
+            return [(account_row(a, sc.width()), a) for a in st["acc"]]
+
+        a = choose(sc, head, options, lambda: footer([("↵", "start"), ("esc", "back")]))
+        if a is not None:
+            return command(s, a["id"])
 
 
 def main():
+    locale.setlocale(locale.LC_ALL, "")
     if "--record" in sys.argv:
         return record()
     if "--once" in sys.argv:
-        print("\n".join(["SUBSCRIPTIONS"] + [account_row(a) for a in accounts()] + ["", "SESSIONS"] + [session_row(s) for s in sessions(20)]))
+        rows = [[("ACCOUNTS", BOLD)]] + [account_row(a, 96) for a in accounts()] + [r for r, _ in lines(sessions(), "", 96)]
+        print("\n".join("".join(t for t, _ in r).rstrip() for r in rows))
         return
+    os.environ.setdefault("ESCDELAY", "25")
     chosen = curses.wrapper(panel)
     if chosen:
         argv, cwd = chosen

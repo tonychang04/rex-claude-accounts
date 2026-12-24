@@ -2,7 +2,8 @@
 
 Use several Claude Code accounts in [Rex](https://www.superlogical.com/rex), on this computer and on your cloud machines.
 
-- **See every account's limits** next to your sessions, in a pane on the right.
+- **See every account's limits** as bars, next to your sessions, in a pane on the right.
+- **See what needs you**: sessions are grouped by needs you, working, ready and earlier.
 - **Continue a session with another account.** Pick the session, pick the account, press Enter.
 - **Choose where Claude runs**: this computer or a cloud machine, each with its own accounts.
 - **Bind an account to a folder**, so work projects always open with the work account.
@@ -26,6 +27,21 @@ require("claude_accounts").setup{}
 ```
 
 You need Claude Code, Rex and Python 3.
+
+```
+ACCOUNTS
+normal login         5h ━━━━━━━━━  38%  2h    week ━━━━━━━━━  61%  4d
+work                 5h ━━━━━━━━━   0%        week ━━━━━━━━━  12%  6d
+
+NEEDS YOU  1
+? Fix the login redirect                          web-app   2m
+
+WORKING  2
+⠹ Add retry to the uploader                       api       1m
+⠹ Update the pricing page                         web-app   4m
+
+↵ continue    / search    r refresh    q close
+```
 
 ## Keys
 
