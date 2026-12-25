@@ -12,6 +12,8 @@ M.panel_bin = os.getenv("HOME") .. "/.local/bin/claude-panel"
 M.key, M.here_key, M.panel_key = "cmd+shift+a", "cmd+shift+enter", "cmd+shift+u"
 -- Cloud places. list: a command that prints one name per line. ssh(name, tty): the command that reaches it; the
 -- remote command line is added as the last argument.
+-- secrets = { "instabox" } turns on the cloud login: one Claude subscription for all these machines, kept as an InstaBox
+-- Secret; org = "NAME" when it isn't your default organization.
 M.cloud = nil
 
 local function quote(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
@@ -49,7 +51,8 @@ end
 local function panel_command()
   if not M.cloud then return { M.panel_bin } end
   return { "/usr/bin/env", "CLAUDE_PANEL_CLOUD={\"list\":" .. json_list(M.cloud.list) .. ",\"ssh\":" .. json_list(M.cloud.ssh("{name}", false)) ..
-    ",\"tty\":" .. json_list(M.cloud.ssh("{name}", true)) .. "}", M.panel_bin }
+    ",\"tty\":" .. json_list(M.cloud.ssh("{name}", true)) .. (M.cloud.secrets and ",\"secrets\":" .. json_list(M.cloud.secrets) or "") ..
+    (M.cloud.org and ",\"org\":" .. json_list({ M.cloud.org }):sub(2, -2) or "") .. "}", M.panel_bin }
 end
 
 local function places()

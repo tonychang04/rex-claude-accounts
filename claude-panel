@@ -2,21 +2,29 @@
 """claude-panel: your Claude subscriptions with their limits, and your sessions. Pick a session, pick an account,
 and it continues there. Needs claude-as next to it. It reads names, limits and session lists, never a login.
 
-  claude-panel            the panel: arrows or j/k, Enter, / to search, r to refresh, q to close; the mouse works too
+  claude-panel            the panel: arrows or j/k, Enter to switch a session's account, c for all cloud machines, a for all
+                          accounts, / to search, e for earlier ones, r to refresh, q to close; the mouse works too
   claude-panel --once     print it once and exit
   claude-panel --json     accounts and sessions of this machine, for a panel on another machine
   claude-panel --record   for your Claude Code status line: saves the limits it is given on stdin, prints nothing
 """
-import curses, glob, json, locale, os, re, shlex, subprocess, sys, threading, time, unicodedata
+import curses, datetime, glob, hashlib, importlib.machinery, importlib.util, json, locale, os, re, shlex, shutil, subprocess, sys, termios, textwrap, threading, time, unicodedata, zoneinfo
 
 HOME = os.path.expanduser("~")
 MAIN = HOME + "/.claude"
 ROOT = os.environ.get("CLAUDE_ACCOUNTS_DIR", HOME + "/.claude-accounts")
+NAMES = ROOT + "/names.json"   # what you call the logins that have no name of their own
 USAGE = os.environ.get("CLAUDE_USAGE_DIR", MAIN + "/usage")
 TOOL = os.path.join(os.path.dirname(os.path.realpath(__file__)), "claude-as")
-PLAIN, DIM, BOLD, GREEN, AMBER, RED, BLUE = range(7)
+PLAIN, DIM, AMBER, RED, ACCENT = range(5)   # two weights, one accent; amber and red only warn
+COLORS = (5, 6, 7, 8)   # one for each subscription, on its card and on its sessions
 CLOUD = os.environ.get("CLAUDE_PANEL_CLOUD")   # {"list": argv, "ssh": argv, "tty": argv}; "{name}" stands for the machine
+# and, for the cloud login, "secrets": the command that manages InstaBox Secrets, ["instabox"], and "org"
+WHOLE = 90   # characters; a saved token that is shorter was cut off when it was copied
+SECRET = re.compile(r"CLAUDE_LOGIN_([A-Z0-9][A-Z0-9_]{0,19})\Z")
+SHARED = "CLAUDE_CODE_OAUTH_TOKEN"   # a login that was saved before there were names; it shows as "shared"
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*\Z")
+FIVE, WEEK = 5 * 3600, 7 * 86400
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
@@ -31,65 +39,366 @@ def load(path):
         return None
 
 
+_helper = []
+
+
+def cloud_login():
+    """the cloud-login tool next to this one, as a module; None when it isn't installed"""
+    if not _helper:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "cloud-login")
+        if not os.path.exists(path):
+            _helper.append(None)
+        else:
+            sys.dont_write_bytecode = True
+            loader = importlib.machinery.SourceFileLoader("cloud_login", path)
+            _helper.append(importlib.util.module_from_spec(importlib.util.spec_from_loader("cloud_login", loader)))
+            loader.exec_module(_helper[0])
+    return _helper[0]
+
+
 def record():
     d = json.load(sys.stdin)
     sid, lim = d.get("session_id"), d.get("rate_limits") or {}
     if not sid or "/" in sid or not (lim.get("five_hour") or lim.get("seven_day")):
         return
-    os.makedirs(USAGE, exist_ok=True)
     acct = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")) or "default"
-    tmp = "%s/%s.tmp" % (USAGE, sid)
+    if acct == "default" and cloud_login():
+        login = cloud_login().login_of_session(sid)   # on a cloud machine: the subscription this session runs on
+        acct = "login:" + login if login else acct
+    keep(sid, acct, lim.get("five_hour"), lim.get("seven_day"))
+
+
+def keep(sid, acct, five, week):
+    os.makedirs(USAGE, exist_ok=True)
+    now, path = int(time.time()), "%s/%s.json" % (USAGE, sid)
+    who = profile("main" if acct == "default" else acct) if not acct.startswith("login:") else None
+    new = {"t": now, "acct": acct, "session_id": sid, "five": five, "week": week, "sub": (who or {}).get("sub")}
+    old = load(path) or {}
+    log = [x for x in old.get("log") or [{k: old.get(k) for k in ("t", "acct", "five", "week")}] if (x.get("t") or 0) > now - WEEK]
+    # the log keeps when a number was first seen: an idle session repeats its old numbers for hours
+    if not log or any(log[-1].get(k) != new[k] for k in ("acct", "five", "week")):
+        log.append({k: new[k] for k in ("t", "acct", "five", "week", "sub")})
+    tmp = path[:-5] + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"t": int(time.time()), "acct": acct, "session_id": sid,
-                   "five": lim.get("five_hour"), "week": lim.get("seven_day")}, f)
-    os.replace(tmp, "%s/%s.json" % (USAGE, sid))
+        json.dump(dict(new, log=log[-150:]), f)
+    os.replace(tmp, path)
+
+
+def moment(text, zone, now):
+    """"Dec 29 at 7am", "Jan 1, 2027 at 7:30am" or "4pm" as a time, or None"""
+    m = re.match(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:, (\d{4}))? at )?(\d{1,2})(?::(\d\d))?(am|pm)\Z", text.strip())
+    try:
+        z = zoneinfo.ZoneInfo(zone)
+        n = datetime.datetime.fromtimestamp(now, z)
+        hour = int(m[4]) % 12 + (12 if m[6] == "pm" else 0)
+        t = n.replace(hour=hour, minute=int(m[5] or 0), second=0, microsecond=0)
+        if m[1]:
+            month = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec").index(m[1]) + 1
+            t = t.replace(year=int(m[3] or n.year), month=month, day=int(m[2]))
+            if not m[3] and t < n - datetime.timedelta(days=30):
+                t = t.replace(year=n.year + 1)
+        elif t < n:
+            t += datetime.timedelta(days=1)
+        return int(t.timestamp())
+    except (TypeError, ValueError, KeyError, OSError):
+        return None
+
+
+def read_usage(text, now):
+    """what Claude Code's own /usage says: {"five": …, "week": …}, as the status line has it; only what's there"""
+    out = {}
+    for key, what in (("five", "session"), ("week", r"week \(all models\)")):
+        m = re.search(r"^Current %s: (\d+(?:\.\d+)?)%% used(.*)$" % what, text, re.M)
+        if m:
+            r = re.search(r"resets (.+?) \(([\w/+-]+)\)", m[2])
+            out[key] = {"used_percentage": float(m[1]), "resets_at": moment(r[1], r[2], now) if r else None}
+    return out
+
+
+class Limits:
+    """asks Claude Code itself for the limits of every subscription: its /usage command, which uses no tokens and starts no
+    conversation. It takes some seconds of work for each, so a number is good for half an hour; r reads them all again."""
+
+    def __init__(self):
+        self.busy, self.said, self.tried, self.lock, self.news = set(), {}, {}, threading.Semaphore(2), False
+
+    def refresh(self, acc, force=False):
+        for a in acc:
+            n, now = a["id"], time.time()
+            old = now - max(a["fresh"] or 0, self.tried.get(n, 0)) > 1800
+            if a["in"] and not a.get("cloud") and n not in self.busy and (force or old):
+                self.busy.add(n)
+                self.tried[n] = now
+                threading.Thread(target=self.read, args=(n,), daemon=True).start()
+
+    def read(self, n):
+        try:
+            with self.lock:
+                r = subprocess.run([TOOL, n, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90, cwd=HOME)
+            text = r.stdout.decode("utf-8", "replace")
+            got = read_usage(str(json.loads(text[text.index("{"):]).get("result")), time.time())
+            if got:
+                keep("limits-" + n, "default" if n == "main" else n, got.get("five"), got.get("week"))
+            self.said[n] = "" if got else "Claude Code gives no number for it"
+        except (OSError, subprocess.SubprocessError):
+            self.said[n] = "Claude Code didn't answer"
+        except (ValueError, AttributeError):
+            self.said[n] = "no number, sign in again"
+        finally:
+            self.busy.discard(n)
+            self.news = True
+
+
+class Tabs:
+    """the names of the Rex tabs that sessions of this computer run in, read in the background: {process ID: name}"""
+
+    def __init__(self):
+        self.names, self.t, self.busy = {}, 0, False
+        self.rex = shutil.which("rex") or next((p for p in (HOME + "/.local/bin/rex", "/opt/homebrew/bin/rex", "/usr/local/bin/rex") if os.path.exists(p)), None)
+
+    def refresh(self, force=False):
+        if self.rex and not self.busy and (force or time.time() - self.t > 20):
+            self.busy, self.t = True, time.time()
+            threading.Thread(target=self.read, daemon=True).start()
+
+    def ask(self, *args):
+        r = subprocess.run([self.rex, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        return json.loads(r.stdout)
+
+    def read(self):
+        try:
+            out = {}
+            for one in self.ask("session", "ls", "--json")["sessions"]:
+                for w in self.ask("session", "inspect", one["session_id"], "--json")["windows"]:
+                    for b in [b for x in w.get("layers") or [] for b in x.get("blocks") or [] if w.get("label")]:
+                        try:
+                            pid = self.ask("block", "call", "-b", b["block_id"], "process")["foreground"]["pid"]
+                        except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                            continue   # a pane without a program
+                        out[pid] = clean(w["label"])[:60]
+            self.names = out
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass   # no Rex here, or an older one: the names stay as Claude Code gives them
+        finally:
+            self.busy = False
 
 
 def readings():
     return [d for d in (load(p) for p in glob.glob(USAGE + "/*.json")) if d]
 
 
-def window(d, key, now):
-    """(percent used or None, seconds until it starts again or None); a window that has ended counts as 0 used"""
-    w = (d or {}).get(key) or {}
-    p, end = w.get("used_percentage"), w.get("resets_at") or 0
-    if p is None:
-        return None, None
-    return (0, None) if end and end < now else (float(p), end - now if end else None)
+def of_now(d):
+    """a reading without what was read while this account's folder was signed in to another subscription"""
+    def ok(x):
+        n = str(x.get("acct"))
+        now = None if n.startswith("login:") else (profile("main" if n == "default" else n) or {}).get("sub")
+        return not (now and x.get("sub")) or now == x["sub"]
+    log = [x for x in d.get("log") or [] if ok(x)]
+    return dict(d, log=log) if ok(d) else dict(d, log=log, five=None, week=None)
+
+
+def number(x):
+    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) and abs(x) < 1e12 else None
+
+
+def points(files, key):
+    """{account: [(first seen, percent, end of the window, session)]}, oldest first"""
+    out = {}
+    for d in files:
+        for x in d.get("log") or [d]:
+            w = x.get(key) or {}
+            t, p = number(x.get("t")), number(w.get("used_percentage"))
+            if t and p is not None:
+                out.setdefault(x.get("acct"), []).append((t, p, number(w.get("resets_at")) or 0, d.get("session_id")))
+    return {a: sorted(v, key=lambda x: x[0]) for a, v in out.items()}
+
+
+def window(pts, length, now):
+    """{"p": percent used or None, "end": when it starts again or None, "empty": when it runs out at this pace}
+    empty is None when nobody can tell yet, and `end` when it lasts. A window that has ended counts as 0 used."""
+    if not pts:
+        return {"p": None, "end": None, "empty": None}
+    end = max(x[2] for x in pts)
+    if not end:
+        return {"p": pts[-1][1], "end": None, "empty": None}
+    if end < now:
+        return {"p": 0.0, "end": None, "empty": None}
+    pts = [x for x in pts if abs(x[2] - end) < 1800]   # only this window: what was before a reset says nothing about now
+    # Use only grows inside a window, so a lower number is another session's older one. If one session sees its own number
+    # drop, the limit itself was changed: count from there.
+    last, since = {}, 0
+    for t, p, _, sid in pts:
+        if p < last.get(sid, 0) - 5:
+            since = t
+        last[sid] = p
+    line, top = [(end - length, 0.0)] if not since else [], 0.0
+    for t, p, _, _ in pts:
+        if t >= since:
+            top = max(top, p)
+            line.append((min(max(t, end - length), now), top))
+    line.append((now, top))
+    return {"p": top, "end": end, "empty": runs_out(line, length, end, now)}
+
+
+def runs_out(line, length, end, now):
+    """when the limit is empty at the pace of the last day (for the 5 hours: of the last 90 minutes)"""
+    p, begin = line[-1][1], max(line[0][0], now - (86400 if length == WEEK else 5400))
+    if p >= 100:
+        return now
+    if now - begin < (3600 if length == WEEK else 600):
+        return None
+    before = 0.0
+    for (t0, p0), (t1, p1) in zip(line, line[1:]):
+        if t0 <= begin <= t1:
+            before = p0 + (p1 - p0) * (begin - t0) / (t1 - t0) if t1 > t0 else p1
+    pace = (p - before) / (now - begin)
+    return min(end, now + (100 - p) / pace) if pace > 0 else end
+
+
+def called(key, default="normal login"):
+    """the name you gave a login that has none of its own"""
+    n = (load(NAMES) or {}).get(key)
+    return n if isinstance(n, str) and NAME.match(n) else default
+
+
+def call(key, name):
+    d = dict(load(NAMES) or {}, **{key: name})
+    os.makedirs(ROOT, mode=0o700, exist_ok=True)
+    with open(NAMES + ".tmp", "w") as f:
+        json.dump(d, f)
+    os.replace(NAMES + ".tmp", NAMES)
 
 
 _who = {}
 
 
-def signed_in(n):
-    """whether a login was made in this account's folder; reads the profile Claude Code keeps there, not the login"""
+def profile(n):
+    """what Claude Code keeps about the person signed in to this account's folder: {"sub": which subscription, "plan"}; None when
+    nobody is. Only the plan and a fingerprint of the IDs are used, never the address and never the login."""
     p = HOME + "/.claude.json" if n == "main" else "%s/%s/.claude.json" % (ROOT, n)
     try:
         key = (p, os.path.getmtime(p))
     except OSError:
-        return False
+        return None
     if key not in _who:
-        _who[key] = bool((load(p) or {}).get("oauthAccount"))
+        o = (load(p) or {}).get("oauthAccount")
+        if isinstance(o, dict) and o:
+            ids = "%s/%s" % (o.get("accountUuid"), o.get("organizationUuid"))
+            kind = str(o.get("organizationType") or "").replace("claude_", "").capitalize()
+            _who[key] = {"sub": hashlib.sha256(ids.encode()).hexdigest()[:12] if o.get("accountUuid") else None,
+                         "plan": clean(o.get("planDisplayName") or kind)[:14]}
+        else:
+            _who[key] = None
     return _who[key]
 
 
-def accounts():
-    now, new = time.time(), {}
-    for d in readings():
-        if (d.get("five") or d.get("week")) and d.get("t", 0) > new.get(d.get("acct"), {}).get("t", 0):
-            new[d.get("acct")] = d
-    out = []
+def accounts(logins=False):
+    """the subscriptions of this machine; two names for the same one make one entry. With logins=True: what this machine knows
+    about each cloud login it has used"""
+    now, files, seen = time.time(), [of_now(d) for d in readings()], {}
+    five, week = points(files, "five"), points(files, "week")
+    for d in files:
+        for x in [d] + (d.get("log") or []):
+            if x.get("five") or x.get("week"):
+                seen[x.get("acct")] = max(seen.get(x.get("acct"), 0), number(x.get("t")) or 0)
+    fresh = {d.get("acct"): d.get("t") for d in files if str(d.get("session_id")).startswith("limits-")}
+    login = (cloud_login().history() or [{}])[-1].get("name") if cloud_login() else None
+
+    def account(n, keys, name, who=None, also=(), five=five):
+        def all_(pts):
+            return sorted((x for k in keys for x in pts.get(k, [])), key=lambda x: x[0])
+        end = max([x[2] for x in all_(week)] or [0])
+        read = max([seen.get(k) or 0 for k in keys]) or None
+        last = max((d for d in files if d.get("acct") in keys), key=lambda d: number(d.get("t")) or 0, default={})
+        if not last.get("five"):   # not every plan has one, and an old number says nothing about now
+            five = {}
+        return {"id": n, "name": name, "five": window(all_(five), FIVE, now), "week": window(all_(week), WEEK, now), "read": read,
+                "in": bool(read or who) or keys[0].startswith("login:"), "plan": (who or {}).get("plan") or "", "sub": (who or {}).get("sub"),
+                "also": list(also), "fresh": max([fresh.get(k) or 0 for k in keys]),
+                "guess": bool(end and end < now)}   # the week has restarted since the last reading: use elsewhere isn't known
+    if logins:
+        return [account(k[6:], [k], k[6:]) for k in sorted(x for x in seen if str(x).startswith("login:"))]
+    out, groups = [], {}
     for n in ["main"] + sorted(os.path.basename(p.rstrip("/")) for p in glob.glob(ROOT + "/*/")):
-        d = new.get("default" if n == "main" else n)
-        out.append({"id": n, "name": "normal login" if n == "main" else n, "five": window(d, "five", now),
-                    "week": window(d, "week", now), "age": now - d["t"] if d else None, "in": bool(d) or signed_in(n)})
+        who = profile(n)
+        if n == "main" and login:
+            out.append(account(n, ["login:" + login], login))
+        elif n == "main" or who or n in seen:   # a folder where nobody ever signed in is no account
+            groups.setdefault((who or {}).get("sub") or n, []).append(n)
+    for ids in groups.values():
+        names = [n for n in ids if n != "main"]
+        name = called("main") if "main" in ids else names[0]
+        if name == "normal login" and names:
+            name = names[0]
+        out.append(account(ids[0], ["default" if n == "main" else n for n in ids], name, profile(ids[0]),
+                           [n for n in ids if n != "main" and n != name]))
+    _names.update({i: a["name"] for a in out for i in [a["id"]] + a["also"]})
+    _same.update({n: a["id"] for a in out for n in a["also"]})
+    _same.update({n: ids[0] for ids in groups.values() for n in ids})
     return out
+
+
+_names, _same = {}, {}   # what an account is called; which entry it belongs to
+
+
+def pack(a):
+    """an account for a panel on another machine: seconds from now, because clocks differ"""
+    now = time.time()
+    left = {k: a[k]["end"] - now if a[k]["end"] else None for k in ("five", "week")}
+    return {"id": a["id"], "name": a["name"], "five": [a["five"]["p"], left["five"]], "week": [a["week"]["p"], left["week"]],
+            "empty": {k: a[k]["empty"] - now if a[k]["empty"] else None for k in ("five", "week")},
+            "age": now - a["read"] if a["read"] else None, "in": a["in"], "guess": a["guess"], "plan": a.get("plan", ""), "sub": a.get("sub")}
+
+
+def unpack(d):
+    """the same back; another machine wrote it, so only what fits is taken"""
+    now, empty = time.time(), d.get("empty") if isinstance(d.get("empty"), dict) else {}
+
+    def at(x):
+        return now + number(x) if number(x) is not None else None
+
+    def win(k):
+        p, left = d[k]
+        end = at(left) if number(p) is not None else None
+        return {"p": number(p), "end": end, "empty": min(at(empty.get(k)), end) if end and at(empty.get(k)) else None}
+    age = number(d.get("age"))
+    return {"id": d["id"], "name": clean(d["name"]), "five": win("five"), "week": win("week"),
+            "read": now - age if age is not None else None, "in": bool(d.get("in")), "guess": bool(d.get("guess")),
+            "plan": clean(d.get("plan") or "")[:14], "sub": d["sub"] if re.match(r"[0-9a-f]{12}\Z", str(d.get("sub"))) else None, "also": [], "fresh": 0}
 
 
 def used(a):
     """the fuller of the two windows, which is the one that stops you; accounts without a reading come last"""
-    p = [x[0] for x in (a["five"], a["week"]) if x[0] is not None]
+    p = [a[k]["p"] for k in ("five", "week") if a[k]["p"] is not None]
     return max(p) if p else 101 if a["in"] else 102
+
+
+def short_of(w):
+    """whether this window runs out before it starts again"""
+    return bool(w["empty"] and w["end"] and w["empty"] < w["end"])
+
+
+def tight(a):
+    """(the limit that stops you first, the other one), as "five" or "week" """
+    out = [k for k in ("week", "five") if short_of(a[k]) and (k == "week" or a[k]["p"] >= 50)]
+    k = min(out, key=lambda k: a[k]["empty"]) if out else max(("week", "five"), key=lambda k: -1 if a[k]["p"] is None else a[k]["p"])
+    return k, "five" if k == "week" else "week"
+
+
+def in_use(acc, ses, before=None):
+    """the account you work with: the one shown stays while a session of it is active, so the top doesn't jump"""
+    now, last = time.time(), {}
+    for s in ses:
+        if s["state"] != "saved" and not s.get("place"):
+            last[s["acct"]] = max(last.get(s["acct"], 0), now if s["state"] in ("work", "back") else s["t"])
+    ids = [a["id"] for a in acc]
+    if before in ids and last.get(before, 0) > now - 1800:
+        return before
+    open_ = [i for i in ids if i in last]
+    if open_:
+        return max(open_, key=lambda i: last[i])
+    return max(acc, key=lambda a: a["read"] or 0)["id"] if acc else None
 
 
 def alive(pid):
@@ -100,7 +409,15 @@ def alive(pid):
         return False
 
 
-def sessions(limit=80):
+def told(sid, name):
+    """a session's name; for one that Claude Code only calls a branch: what its conversation is about, with the number"""
+    m = re.match(r"(?:Branched session|Untitled)\s*(\(Branch[^)]*\))?\Z", name)
+    path = next(iter(glob.glob("%s/projects/*/%s.jsonl" % (MAIN, sid))), None) if m else None
+    about = path and title(path, False)[1]
+    return " ".join(x for x in (cut(about, 60), m[1]) if x) if about else name
+
+
+def sessions(limit=80, tabs=None):
     """open sessions, then saved conversations that have a title, newest first"""
     acct_of = {d.get("session_id"): d.get("acct") for d in readings()}
     seen, out = set(), []
@@ -110,7 +427,7 @@ def sessions(limit=80):
             if d and d.get("sessionId") and d["sessionId"] not in seen and alive(d.get("pid")):
                 seen.add(d["sessionId"])
                 state = {"busy": "work", "waiting": "wait", "shell": "back"}.get(d.get("status"), "idle")
-                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": clean(d.get("name") or "Untitled"), "acct": acct,
+                out.append({"id": d["sessionId"], "cwd": d.get("cwd") or HOME, "name": (tabs or {}).get(d.get("pid")) or told(d["sessionId"], clean(d.get("name") or "Untitled")), "own": clean(d.get("name") or ""), "acct": acct,
                             "state": state, "t": (d.get("statusUpdatedAt") or d.get("updatedAt") or 0) / 1000.0})
     files = []
     for p in glob.glob(MAIN + "/projects/*/*.jsonl"):
@@ -127,16 +444,22 @@ def sessions(limit=80):
             seen.add(sid)
             a = acct_of.get(sid) or ""
             out.append({"id": sid, "cwd": cwd, "name": name, "acct": "main" if a == "default" else a, "state": "saved", "t": t})
+    for s in out:
+        s["acct"] = _same.get(s["acct"], s["acct"])
+    names = [s["name"] for s in out if s["state"] != "saved"]
+    for s in out:
+        if s.get("own") and s["name"] != s["own"] and names.count(s["name"]) > 1:   # several in one tab
+            s["name"] += " · " + (re.search(r"Branch \d+", s["own"]) or [s["own"]])[0]
     return out
 
 
 _titles = {}
 
 
-def title(path):
-    """folder and title of a saved conversation: your own title, else Claude's, else the first words"""
+def title(path, mine=True):
+    """folder and title of a saved conversation: your own title (not with mine=False), else Claude's, else the first words"""
     try:
-        key = (path, os.path.getmtime(path))
+        key = (path, os.path.getmtime(path), mine)
         if key in _titles:
             return _titles[key]
         with open(path, "rb") as f:
@@ -165,7 +488,7 @@ def title(path):
                 c = next((b.get("text") for b in c if isinstance(b, dict) and b.get("type") == "text"), "")
             if isinstance(c, str) and not c.lstrip().startswith("<"):
                 first = c
-    _titles[key] = (cwd, clean(" ".join((own or auto or first).split())))
+    _titles[key] = (cwd, clean(" ".join((mine and own or auto or first).split())))
     return _titles[key]
 
 
@@ -174,9 +497,12 @@ class Cloud:
 
     def __init__(self):
         self.conf, self.data, self.busy, self.t = json.loads(CLOUD) if CLOUD else None, {}, False, 0
+        self.names, self.silent = [], set()
+        self.newest, self.locks = {}, {}
+        self.saved, self.said, self.jobs = None, {}, 0   # the saved subscriptions; what a machine answered to a change; changes on their way
 
     def refresh(self, force=False):
-        if self.conf and not self.busy and (force or time.time() - self.t > 180):
+        if self.conf and not self.busy and (force or time.time() - self.t > (4 if self.moving() else 180)):
             self.busy = True
             threading.Thread(target=self.read, daemon=True).start()
 
@@ -193,6 +519,9 @@ class Cloud:
     def read(self):
         try:
             names = [n for n in self.out(self.conf["list"]).split() if re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", n)]
+            self.names = names[:30]
+            if self.conf.get("secrets") and (self.saved is None or not self.moving()):
+                self.read_saved()
             jobs = [threading.Thread(target=self.one, args=(n,), daemon=True) for n in names[:30]]
             [j.start() for j in jobs]
             [j.join() for j in jobs]
@@ -207,13 +536,150 @@ class Cloud:
             # another machine wrote this: take only what fits
             ses = [dict(id=x["id"], cwd=clean(x["cwd"]), name=clean(x["name"]), acct=x["acct"], state=x["state"], t=float(x["t"]), place=name)
                    for x in d["sessions"] if re.match(r"[0-9a-f-]{36}\Z", x["id"]) and x["state"] in MARKS and (not x["acct"] or NAME.match(x["acct"]))]
-            acc = [dict(a, five=tuple(a["five"]), week=tuple(a["week"]), name=clean(a["name"])) for a in d["accounts"] if NAME.match(a["id"])]
-            self.data[name] = {"sessions": ses, "accounts": acc}
-        except (ValueError, KeyError, TypeError):
-            pass
+            acc = [unpack(a) for a in d["accounts"] if NAME.match(a["id"])]
+            self.data[name] = {"sessions": ses, "accounts": acc, "login": self.newer(name, login_from(d.get("login"))),
+                               "logins": [unpack(a) for a in d.get("logins") or [] if NAME.match(a["id"])]}
+            self.silent.discard(name)
+            if self.said.get(name) in ("no answer", "not switched"):   # it answers again: did the change arrive?
+                if (self.data[name]["login"] or {}).get("name") == self.newest.get(name):
+                    self.said.pop(name)
+                else:
+                    self.said[name] = "not switched"
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.silent.add(name)
 
     def sessions(self):
         return [s for d in list(self.data.values()) for s in d["sessions"]]
+
+    # ---- the cloud login: one InstaBox Secret for each subscription. Only their names are ever read here.
+
+    def secrets(self, *args):
+        return self.conf["secrets"] + ["secrets"] + list(args) + (["--org", self.conf["org"]] if self.conf.get("org") and args[0] in ("ls", "set") else [])
+
+    def newer(self, machine, login):
+        """an answer that was on its way during a change must not undo it on the screen"""
+        had = (self.data.get(machine) or {}).get("login")
+        return had if had and login and had["since"] > login["since"] else login
+
+    def read_saved(self):
+        try:
+            items = json.loads(self.out(self.secrets("ls", "--json")))["items"]
+            names = [SECRET.match(x["name"]) for x in items if x.get("delivery") == "proxy" and x.get("size", WHOLE) >= WHOLE]
+            self.saved = sorted(m[1].lower().replace("_", "-") for m in names if m)
+            if any(x["name"] == SHARED and x.get("delivery") == "proxy" for x in items):
+                self.saved.append("shared")
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def on(self):
+        return bool(self.conf and self.conf.get("secrets"))
+
+    def logins(self):
+        """[(machine, what it says about its login)]"""
+        return [(n, self.data[n]["login"]) for n in list(self.names) if n in self.data and self.data[n].get("login")]
+
+    def chosen(self):
+        """the login that was chosen last; the machines know it, nothing is kept here"""
+        known = [(x["since"], x["name"]) for _, x in self.logins() if x["name"]]
+        return max(known)[1] if known else None
+
+    def moving(self):
+        return self.jobs > 0 or any(a["step"] in ("turn", "asks", "typed", "closing", "starting") for _, x in self.logins() for a in x["agents"])
+
+    def subscriptions(self):
+        """every saved subscription as an account, with the newest reading any machine has of it"""
+        out = []
+        for n in self.saved or []:
+            seen = [a for d in list(self.data.values()) for a in d.get("logins", []) if a["id"] == n and a["read"]]
+            out.append(max(seen, key=lambda a: a["read"]) if seen else
+                       {"id": n, "name": n, "five": window([], FIVE, 0), "week": window([], WEEK, 0), "read": None, "in": True, "guess": False, "plan": "", "sub": None, "also": [], "fresh": 0})
+        return out
+
+    def change(self, name, machines=None):
+        """use the subscription `name` on these machines, or on all"""
+        self.said = {}
+        for m in machines or list(self.names):
+            self.jobs += 1
+            self.newest[m] = name
+            threading.Thread(target=self.change_in_turn, args=(m, name), daemon=True).start()
+
+    def change_in_turn(self, machine, name):
+        """one change after the other on a machine, and only the newest choice counts"""
+        with self.locks.setdefault(machine, threading.Lock()):
+            if self.newest.get(machine) == name:
+                self.change_one(machine, name)
+            else:
+                self.jobs -= 1
+
+    def change_one(self, machine, name):
+        said = "no answer"
+        try:
+            secret = SHARED if name == "shared" else "CLAUDE_LOGIN_" + name.upper().replace("-", "_")
+            now = json.loads(self.out(self.secrets("show", machine, "--json")))["secrets"]
+            if now != "all" and secret not in now:   # the selection is replaced as a whole, so everything it has is named again
+                r = subprocess.run(self.secrets("select", machine, "--secrets", json.dumps(sorted(now + [secret]))), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                if r.returncode:
+                    said = "not changed: its workspace doesn't have " + name
+                    return
+            r = subprocess.run(self.argv("ssh", machine, "$HOME/.local/bin/cloud-login use " + name), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=90)
+            d = {"error": "cloud-login isn't installed there"} if r.returncode == 127 else json.loads(r.stdout.decode("utf-8", "replace"))
+            said = clean(d["error"])[:120] if d.get("error") else ""
+            if machine in self.data and not said:
+                self.data[machine]["login"] = login_from(d)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            pass
+        finally:
+            self.said[machine] = said
+            self.jobs -= 1
+
+    def account(self, machine):
+        """the account a machine works with, or None"""
+        d = self.data.get(machine)
+        if not d:
+            return None
+        i = in_use(d["accounts"], [dict(s, place=None) for s in d["sessions"]])
+        a = next((a for a in d["accounts"] if a["id"] == i), None)
+        login = (d.get("login") or {}).get("name")
+        if a and i == "main":   # the newest reading any machine has of the same subscription
+            a = next((x for x in self.subscriptions() if x["id"] == login and x["read"]), None) or a
+            a = dict(a, id="main", name=login or (called("cloud", "own login") if a["name"] == "normal login" else a["name"]), login=login)
+        return a
+
+    def groups(self):
+        """[([machines], account)]: machines that use the same subscription"""
+        out = []
+        for n in list(self.names):
+            a = self.account(n)
+            if not a:
+                continue
+            for ms, b in out:
+                if a.get("login") and a["login"] == b.get("login") or not a.get("login") and not b.get("login") and same(a, b):
+                    ms.append(n)
+                    if (a["read"] or 0) > (b["read"] or 0):
+                        b.update(a)
+                    break
+            else:
+                out.append(([n], dict(a)))
+        return out
+
+    def machines(self):
+        """[(name, its account or None, a word when there is nothing to show)]"""
+        return [(n, self.account(n), "" if n in self.data else "no answer" if n in self.silent else "reading…") for n in list(self.names)]
+
+
+STEPS = ("done", "turn", "asks", "typed", "closing", "starting", "hand", "failed")
+
+
+def login_from(d):
+    """a machine's answer about its login; another machine wrote it, so only what fits is taken"""
+    if not isinstance(d, dict):
+        return None
+    name = d.get("name") if NAME.match(str(d.get("name") or "")) else None
+    return {"name": name, "since": number(d.get("since")) or 0, "warning": clean(d["warning"])[:40] if d.get("warning") else None,
+            "agents": [{"id": str(a.get("id")), "name": clean(a.get("name") or "")[:200], "step": a["step"], "why": clean(a.get("why") or "")[:120]}
+                       for a in d.get("agents") or [] if isinstance(a, dict) and a.get("step") in STEPS]}
 
 
 # ---------------------------------------------------------------- rows: a row is a list of (text, style)
@@ -229,7 +695,7 @@ def clean(s):
 
 def wide(s):
     """columns on the screen: many Asian letters and emoji take two, joined marks none"""
-    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+    return sum(0 if unicodedata.category(c) in ("Mn", "Me", "Cf") else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
 
 def cut(s, n):
@@ -240,75 +706,383 @@ def cut(s, n):
     return s.rstrip() + "…" if n > 0 else ""
 
 
+def middle(s, n):
+    """shortened in the middle: names often differ at the end"""
+    if wide(s) <= n:
+        return s
+    if n < 12:
+        return cut(s, n)
+    tail = ""
+    while s and wide(s[-1] + tail) <= (n - 1) * 2 // 5:
+        s, tail = s[:-1], s[-1] + tail
+    head = s
+    while wide(head) > n - 1 - wide(tail):
+        head = head[:-1]
+    # end and start at a whole word when one is near
+    i, j = head.rfind(" "), tail.find(" ")
+    if i > 0 and len(head) - i <= 7:
+        head = head[:i]
+    if 0 <= j <= 6 and j < len(tail) - 1:
+        tail = tail[j:]
+    return head.rstrip() + "…" + tail.lstrip()
+
+
+def shorten(s, n, others=()):
+    """a name in n columns that still looks different from the others"""
+    out = middle(s, n)
+    twins = [o for o in others if o != s and middle(o, n) == out]
+    if out == s or not twins:
+        return out
+    same = max(len(os.path.commonprefix([s, o])) for o in twins)
+    same = max(0, s.rfind(" ", 0, same + 1) + 1 if same - s.rfind(" ", 0, same + 1) < n // 2 else same)
+    return cut("…" + s[same:], n)
+
+
 def pad(s, n):
     return s + " " * (n - wide(s))
 
 
-def tone(p):
-    return RED if p >= 95 else AMBER if p >= 80 else GREEN
+def size(row):
+    return sum(wide(t) for t, _ in row)
 
 
-def bar(p, n):
-    full = min(n, int(round(p / 100.0 * n)))
-    if p > 0 and full == 0:
-        full = 1
-    return [("━" * full, tone(p)), ("━" * (n - full), DIM)]
+def spread(left, right, w):
+    """left and right at the two edges of the line"""
+    return left + [(" " * max(2, w - size(left) - size(right)), PLAIN)] + right
 
 
-def meter(label, w, n):
-    p, left = w
-    if p is None:
-        return [(label + " ", DIM), ("━" * n, DIM), ("    –      ", DIM)]
-    return [(label + " ", DIM)] + bar(p, n) + [(" %3d%%" % p, tone(p) if p >= 80 else PLAIN), (("  " + span(left) if left else "").ljust(6), DIM)]
+def fit(w, *rows):
+    """the first of these that fits, longest first"""
+    return next((r for r in rows if size(r) <= w), rows[-1])
 
 
-def account_row(a, w, best=None):
-    name = pad(cut(a["name"], 20), 21)
-    if a["age"] is None:
-        text = "not signed in" if not a["in"] else "signed in, limits show after its first answer" if w >= 68 else "signed in"
-        return [(name, PLAIN), (text, DIM)]
-    n = max(4, min(14, (w - 21 - 36) // 2))
-    row = [(name, PLAIN)] + meter("5h", a["five"], n) + meter("week", a["week"], n)
-    if a["id"] == best and w >= 21 + 36 + 2 * n + 10:
-        row.append(("most room", GREEN))
-    elif a["age"] > 3600 and w >= 21 + 36 + 2 * n + 8:
-        row.append(("%s old" % span(a["age"]), DIM))
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def clock(t, now, about=False):
+    """07:00, tomorrow 07:00, Tue 07:00, or tonight ~22:30; a forecast is rounded, because it isn't exact"""
+    if about:
+        step = 600 if t - now < 86400 else 3600
+        t = max(now, (t + step / 2) // step * step)
+    d, n = time.localtime(t), time.localtime(now)
+    text = ("~" if about else "") + time.strftime("%H:%M", d)
+    # noon to noon, so that a change of the clocks doesn't move the day
+    days = round((time.mktime((d[0], d[1], d[2], 12, 0, 0, 0, 0, -1)) - time.mktime((n[0], n[1], n[2], 12, 0, 0, 0, 0, -1))) / 86400)
+    if days == 0:
+        return ("tonight " if d.tm_hour >= 18 else "today ") + text if about else text
+    if days == 1:
+        return ("tonight " if d.tm_hour < 5 and n.tm_hour >= 12 else "tomorrow ") + text
+    return ("next " if days == 7 else "") + DAYS[d.tm_wday] + " " + text if days <= 7 else "in %d days" % days
+
+
+def tone(w, now):
+    if w["p"] >= 100 or short_of(w) and w["empty"] - now < 3600:
+        return RED
+    return AMBER if short_of(w) or w["p"] >= 90 else ACCENT
+
+
+def bar(p, n, style):
+    full = max(0, min(n, int(round(p / 100.0 * n))))
+    full = 1 if p > 0 and full == 0 else n - 1 if p < 100 and full == n else full
+    return [("━" * full, style), ("─" * (n - full), DIM)]
+
+
+def hue(w, now, color):
+    """the color of a bar: the subscription's own, until little is left"""
+    return color if left(w) >= 25 else tone(w, now) if tone(w, now) != ACCENT else AMBER
+
+
+OF = {"five": "5 hours reset ", "week": "resets "}
+
+
+def left(w):
+    """percent that is left; never 0 or 100 when that isn't quite true"""
+    return 0 if w["p"] >= 100 else 100 if w["p"] <= 0 else max(1, min(99, int(round(100 - w["p"]))))
+
+
+def no_limits(a, w, now):
+    """what to say about an account without a number that still counts, or None"""
+    if a["read"] is None or a["week"]["p"] is None and a["five"]["p"] is None:
+        if a.get("fail"):
+            return [("can't read the limits", AMBER)]
+        return fit(w, [("signed in, no number yet", DIM)], [("signed in", DIM)]) if a["in"] else [("not signed in", DIM)]
+    if a["guess"] and a.get("fail"):
+        k = tight(a)[0]
+        return fit(w, [("can't read the limits", AMBER), (" · %d%% left %s ago" % (left(a[k]), span(now - a["read"])), DIM)], [("can't read", AMBER), (" · %d%% %s ago" % (left(a[k]), span(now - a["read"])), DIM)])
+    if a["guess"]:
+        return fit(w, [("likely 100%% left · last used %s ago" % span(now - a["read"]), DIM)], [("likely 100% left", DIM)], [("~100% left", DIM)])
+
+
+def outlook(a, now, w):
+    """one line: until when the account lasts"""
+    k, k2 = tight(a)
+    x, y = a[k], a[k2]
+    warn = tone(x, now)
+    again = OF[k] + clock(x["end"], now) if x["end"] else ""
+    if x["p"] >= 100:
+        say, again = [("Empty now", warn)], "back " + clock(x["end"], now) if x["end"] else ""
+    elif short_of(x):
+        say = [("Empty " + clock(x["empty"], now, True) + " at this pace", warn)]
+        if size(say) > w:
+            say = [("Empty " + clock(x["empty"], now, True), warn)]
+    elif x["empty"] and x["p"] > 0:
+        say, again = [("Lasts until it resets " + clock(x["end"], now), DIM)], ""
+        if size(say) > w:
+            say = [("Resets " + clock(x["end"], now), DIM)]
+    else:
+        say, again = [], again[:1].upper() + again[1:]
+    more = [again] if again else []
+    if now - a["read"] > 3600:
+        more.append("read %s ago" % span(now - a["read"]))
+    more.append("%s %d%% left" % ("5 hours" if k2 == "five" else "week", left(y)) if y["p"] is not None else "%s not reported" % ("5 hours" if k2 == "five" else "week"))
+    row = say
+    if a.get("fail"):
+        row, more = fit(w, [("Can't read the limits, this is %s old" % span(now - a["read"]), AMBER)], [("Can't read, %s old" % span(now - a["read"]), AMBER)]), more[:1]
+    for t in more:
+        longer = row + [((" · " if row else "") + t, DIM)]
+        if size(longer) > w:
+            break
+        row = longer
     return row
 
 
+def card(n, a, color, where, w, now, full=True, word=None):
+    """one subscription: its number, name and plan, how much is left, until when, and where it's used. full: three lines, else one"""
+    k, _ = tight(a)
+    none = no_limits(a, w - 12, now)
+    right = [word] if word else none or [("%d%% left" % left(a[k]), hue(a[k], now, PLAIN))]
+    head = [("%d " % n if n else "  ", ACCENT), ("● ", color)]
+    room = w - size(head) - size(right) - 2
+    head.append((cut(a["name"], max(4, room)), PLAIN))
+    plan = [("  " + a["plan"], DIM)] if a.get("plan") else []
+    if size(head + plan) + size(right) + 2 <= w:
+        head += plan
+    if full and not none:
+        beside = wide(where) < w // 2
+        say = outlook(a, now, w - 4 - (wide(where) + 2 if beside else 0))
+        if beside and size(say) + wide(where) + 2 > w - 4:   # a narrow pane: the place gets its own line
+            beside, say = False, outlook(a, now, w - 4)
+        rest = spread(say, [(where, color)], w - 4) if beside else say
+        lines_ = [spread(head, right, w), [("    ", PLAIN)] + bar(100 if left(a[k]) == 100 else 100 - a[k]["p"], w - 4, hue(a[k], now, color)),
+                  [("    ", PLAIN)] + rest]
+        return lines_ + ([[("    " + cut(where, w - 4), color)]] if where and not beside else [])
+    if not none and w >= 56:   # one line, with a short bar
+        until = "can't read, %s old" % span(now - a["read"]) if a.get("fail") else ("5h resets " if k == "five" else "resets ") + clock(a[k]["end"], now) if a[k]["end"] else ""
+        end = [("  " + pad(cut(until, 24), 21) if w >= 74 else "", DIM), (right[0][0].rjust(10), right[0][1])]
+        mid = w - size(end) - 4 - 28
+        if mid >= 8:
+            return [[*[(pad(cut("".join(t for t, _ in head[2:3]), 18), 18) if i == 2 else t, st) for i, (t, st) in enumerate(head[:3])],
+                     ("  " + pad(a.get("plan", "")[:6], 8), DIM)] + bar(100 if left(a[k]) == 100 else 100 - a[k]["p"], mid, hue(a[k], now, color)) + end]
+    return [spread(head, right, w)]
+
+
+def account_text(a, room, best=None):
+    """what one quiet line says about an account, in `room` columns"""
+    now = time.time()
+    none = no_limits(a, room, now)
+    if none:
+        return none
+    k, _ = tight(a)
+    x = a[k]
+    warn = tone(x, now)
+    p = [("%d%%" % left(x), DIM if warn == ACCENT else warn), (" left", DIM)]
+    end = [(" · empty " + clock(x["empty"], now, True) if short_of(x) and x["p"] < 100 else " · " + OF[k] + clock(x["end"], now), DIM)] if x["end"] else []
+    old = [(" · read %s ago" % span(now - a["read"]), DIM)] if now - a["read"] > 3600 else []
+    star = [("best", ACCENT), (" · ", DIM)] if a["id"] == best else []
+    # a coloured number has to say why, so then the time goes before the word "left"
+    return fit(room, star + p + end + old, star + p + (end if warn != ACCENT else old or end), *([p[:1] + end] if warn != ACCENT else []), star + p, p, p[:1])
+
+
+def account_row(a, w, best=None):
+    name = [(cut(a["name"], min(20, w * 9 // 20)), PLAIN)]
+    return spread(name, account_text(a, w - size(name) - 2, best), w)
+
+
 def roomiest(acc):
-    known = [a for a in acc if a["age"] is not None]
-    return min(known, key=used)["id"] if len(known) > 1 else None
+    known = [a for a in acc if a["read"] is not None]
+    best = min(known, key=used) if len(known) > 1 else None
+    return best["id"] if best and not best["guess"] else None   # nobody knows it of an account that wasn't used lately
 
 
-MARKS = {"work": ("", BLUE), "wait": ("?", AMBER), "back": ("◐", BLUE), "idle": ("●", GREEN), "saved": ("○", DIM)}
+MARKS = {"work": ("", ACCENT), "wait": ("?", AMBER), "back": ("◐", ACCENT), "idle": ("●", DIM), "saved": ("·", DIM)}
 
 
-def session_row(s, w, tick=0):
-    mark = (SPIN[tick % len(SPIN)], BLUE) if s["state"] == "work" else MARKS[s["state"]]
-    where = s["place"] if s.get("place") else "~" if s["cwd"].rstrip("/") == HOME else os.path.basename(s["cwd"].rstrip("/")) or "/"
-    acct = "" if s["acct"] in ("", "main") else s["acct"]
-    right = "  ".join(x for x in (cut(acct, 18), cut(where, 18) if w >= 60 else "", span(time.time() - s["t"]).rjust(3)) if x)
-    room = max(8, w - wide(right) - 4)
-    return [mark, (" ", PLAIN), (pad(cut(s["name"], room), room), DIM if s["state"] == "saved" else PLAIN), ("  " + right, DIM)]
+def folder(s):
+    return s["place"] if s.get("place") else "~" if s["cwd"].rstrip("/") == HOME else os.path.basename(s["cwd"].rstrip("/")) or "/"
 
 
-GROUPS = [("wait", "NEEDS YOU"), ("work", "WORKING"), ("back", "RUNNING A JOB"), ("idle", "READY"), ("saved", "EARLIER")]
+def columns(ses, w):
+    """(width of the folder column, the folder that needs no mention); 0 where it would say the same on every line, or where there
+    is no room"""
+    where = [folder(s) for s in ses]
+    usual = max(set(where), key=where.count) if where else None
+    if any(s.get("place") for s in ses) or usual and where.count(usual) * 2 <= len(where):
+        usual = None   # a machine's name is never left out
+    shown = {x for x in where if x != usual}
+    return min(16, max(wide(x) for x in shown)) if shown and len(set(where)) > 1 and w >= 50 else 0, usual
+
+
+def session_row(s, w, tick=0, cols=(0, None), names=(), color=DIM, note=""):
+    mark = SPIN[tick % len(SPIN)] if s["state"] == "work" else MARKS[s["state"]][0]
+    where = "" if folder(s) == cols[1] else folder(s)
+    if note and w - wide(note) - (cols[0] + 2 if cols[0] else 0) < 18:
+        note = ""
+    right = ([("  " + note, AMBER)] if note else []) + ([("  " + pad(cut(where, cols[0]), cols[0]), DIM)] if cols[0] else []) + [
+        ("  " + span(max(0, time.time() - s["t"])).rjust(3), DIM)]
+    room = max(4, w - size(right) - 2)
+    return [(mark, AMBER if s["state"] == "wait" else color), (" ", PLAIN), (pad(shorten(s["name"], room, names), room), DIM if s["state"] == "saved" else PLAIN)] + right
+
+
+ORDER = ("wait", "work", "back", "idle")
+HERE = "This Mac" if sys.platform == "darwin" else "This computer"
+BLANK = ([("", PLAIN)], None)
 
 
 def natural(s):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s.lower())]
 
 
-def lines(ses, query, w, tick=0):
-    """[(row, session or None)] grouped by state; the search looks at title, folder and account"""
-    q, out = query.lower().split(), []
-    for state, head in GROUPS:
-        hit = [s for s in ses if s["state"] == state and all(x in (s["name"] + " " + s["cwd"] + " " + (s["acct"] if s["acct"] != "main" else "") + " " + s.get("place", "")).lower() for x in q)]
+def step_text(a):
+    return {"turn": "after its turn", "asks": "needs you first", "typed": a["why"] or "unsent text in it", "closing": a["why"] or "restarting",
+            "starting": "restarting", "hand": "restart it yourself, " + a["why"], "failed": "didn't come back: " + a["why"]}[a["step"]]
+
+
+def progress(cloud, w, tick=0):
+    """after a change: how far the agents are, and what a person has to do"""
+    out, late, agents = [], [], [(m, a) for m, x in cloud.logins() for a in x["agents"]]
+    for m in list(cloud.names):
+        x = (cloud.data.get(m) or {}).get("login")
+        if cloud.said.get(m) or m in cloud.silent:
+            late.append((m, cloud.said.get(m) or "no answer"))
+        elif x and x["warning"]:
+            late.append((m, x["warning"] + " wins over the login"))
+    todo = [(m, a) for m, a in agents if a["step"] != "done"]
+    if cloud.jobs:
+        out.append([(SPIN[tick % len(SPIN)], ACCENT), (" Telling the machines…", DIM)])
+    elif todo:
+        waits = [x for x in todo if x[1]["step"] in ("asks", "typed", "hand", "failed") or x[1]["why"]]
+        busy = len(todo) - len(waits)
+        text = "%d of %d agents have changed" % (len(agents) - len(todo), len(agents))
+        out.append([(SPIN[tick % len(SPIN)], ACCENT) if busy else ("·", DIM), (" " + text, PLAIN),
+                    (" · the rest after their turn" if busy and wide(text) + 32 <= w else "", DIM)])
+        for m, a in waits:
+            right = [(cut(step_text(a), w * 3 // 5), AMBER)]
+            out.append(spread([("? ", AMBER), (middle(a["name"] or m, w - size(right) - 4), PLAIN)], right, w))
+    for m, why in late:
+        out.append([("? ", AMBER), (cut(m, w // 3) + "  ", PLAIN), (cut(why, w - wide(cut(m, w // 3)) - 4), DIM)])
+    return out if len(out) <= 5 else out[:4] + [[("  and %d more" % (len(out) - 4), DIM)]]
+
+
+def same(a, b):
+    """whether two machines mean the same subscription: by its fingerprint, else by the same reset and about the same use"""
+    if a.get("sub") and b.get("sub"):
+        return a["sub"] == b["sub"]
+    old, new = sorted((a, b), key=lambda x: x["read"] or 0)
+    x, y = old["week"], new["week"]
+    if not (x["end"] and y["end"] and x["p"] is not None and y["p"] is not None and abs(x["end"] - y["end"]) < 1800):
+        return False
+    hours = ((new["read"] or 0) - (old["read"] or 0)) / 3600.0
+    return -1 <= y["p"] - x["p"] <= 6 + 10 * hours   # use only grows, so the older number is the lower one
+
+
+def subscriptions(acc, ses, cloud, numbers=None):
+    """every subscription once: [{account, "n": its number, "color", "here": open sessions on this computer, "on": [machines]}].
+    The ones in use stand first. numbers: what has a number already keeps it, so that a key always means the same card."""
+    out = [dict(a, on=[], key=a["id"], here=sum(s["acct"] == a["id"] and s["state"] != "saved" and not s.get("place") for s in ses)) for a in acc]
+    for ms, b in cloud.groups():
+        other = lambda a: a.get("sub") and b.get("sub") and a["sub"] != b["sub"]
+        hit = next((a for a in out if same(a, b)), None) or next((a for a in out if a["name"] == b["name"] and b.get("login") and not other(a)), None)
         if hit:
-            out += [([("", PLAIN)], None), ([(head, BOLD), ("  %d" % len(hit), DIM)], None)]
-            out += [(session_row(s, w, tick), s) for s in sorted(hit, key=lambda s: (natural(s["name"]) if state != "saved" else [], -s["t"]))]
-    return out or [([("", PLAIN)], None), ([("Nothing matches." if q else "No sessions yet.", DIM)], None)]
+            hit["on"] += ms
+            if (b["read"] or 0) > (hit["read"] or 0):
+                hit.update({k: b[k] for k in ("five", "week", "read", "guess")})
+        else:
+            out.append(dict(b, id="cloud:" + ms[0], key="cloud:" + (b.get("login") or b.get("sub") or ms[0]), on=ms, here=0, cloud=True))
+    numbers = {} if numbers is None else numbers
+    out.sort(key=lambda a: (not a["here"], not a["on"]))
+    for a in out:
+        numbers.setdefault(a["key"], len(numbers) + 1)
+    out.sort(key=lambda a: numbers[a["key"]])
+    return [dict(a, n=numbers[a["key"]], color=COLORS[(numbers[a["key"]] - 1) % len(COLORS)]) for a in out]
+
+
+def overview(subs, ses, cloud, limits, w, h, tick=0):
+    """the cards: every subscription with what is left; the ones in use are larger"""
+    now, out = time.time(), []
+    used_ = [a for a in subs if a["here"] or a["on"]] or subs[:1]
+    large = h >= 14 + 4 * len(used_) + len(subs)
+    small = h < len(subs) + 9 and len(used_) < len(subs)   # hardly any room: the others in one line
+    shown = used_ if small else subs
+    for i, a in enumerate(shown):
+        where = [HERE + " %d" % a["here"]] if a["here"] else []
+        if a["on"]:
+            n = sum(s["state"] != "saved" and s["acct"] in ("", "main") for m in a["on"] for s in (cloud.data.get(m) or {"sessions": []})["sessions"])
+            where.append("%s %d" % ("Cloud" if len(a["on"]) == len(cloud.data) else ", ".join(a["on"]), n))
+        word = None
+        if a["id"] in limits.busy and (a["read"] is None or a["guess"]):
+            word = (SPIN[tick % len(SPIN)] + " reading", DIM)
+        full = large and a in used_
+        rows = card(a["n"], dict(a, fail=bool(limits.said.get(a["id"]))), a["color"], " · ".join(where), w, now, full, word)
+        out += ([[("", PLAIN)]] if not i or full or shown[i - 1] in used_ and large else []) + rows
+    if small:
+        out.append([(cut("  also " + ", ".join("%d %s" % (a["n"], a["name"]) for a in subs if a not in used_), w), DIM)])
+    return out + progress(cloud, w, tick)
+
+
+def lines(ses, query, w, tick=0, subs=(), machines=(), earlier=False, steps=None):
+    """[(row, entry or None)]: what needs you, then each place with its sessions, then earlier conversations"""
+    q, out = query.lower().split(), []
+    card_of = {i: a for a in subs for i in [a["id"]] + ["on:" + m for m in a["on"]]}
+
+    def of(s):
+        """the card a session belongs to"""
+        return card_of.get("on:" + s["place"] if s.get("place") and s["acct"] in ("main", "") else "" if s.get("place") else s["acct"])
+    ses = [s for s in ses if all(x in " ".join((s["name"], s.get("own") or "", s["cwd"], (of(s) or {}).get("name") or s["acct"], s.get("place") or "")).lower() for x in q)]
+    ses.sort(key=lambda s: (natural(s["name"]) if s["state"] != "saved" else [], -s["t"]))
+    saved = [s for s in ses if s["state"] == "saved"]
+
+    def rows(some, head):
+        some = sorted(some, key=lambda s: ORDER.index(s["state"]) if s["state"] in ORDER else 9)
+        names, cols, out = [s["name"] for s in some], columns(some, w), []
+        away = [wide(s["place"]) for s in some if s.get("place") and s["state"] == "wait"]
+        if away and not cols[0]:   # where it waits is never left out
+            cols = (min(max(away), 16 if w >= 50 else 10), next((folder(s) for s in some if not s.get("place")), None))
+        for s in some:
+            step = (steps or {}).get(s["id"])
+            note = s["acct"] if s.get("place") and s["acct"] not in ("main", "") else "after its turn" if step == "turn" else "restarting" if step in ("closing", "starting") else ""
+            out.append((session_row(s, w, tick, cols, names, (of(s) or {}).get("color", DIM) if s["state"] != "saved" else DIM, note), s))
+        return ([BLANK, (head, None)] if head else []) + out
+
+    def heading(name, some, word=""):
+        n = [("%d %s" % (sum(s["state"] == k for s in some), what)) for k, what in (("work", "working"), ("back", "running a job"), ("idle", "ready")) if any(s["state"] == k for s in some)]
+        left_ = [(cut(name, min(24, w)), PLAIN), ("  " + " · ".join(n), DIM)]
+        on = []
+        for s in some:
+            a = of(s)
+            if a and a not in on:
+                on.append(a)
+        right = [x for a in on for x in (("  ● ", a["color"]), (a["name"], DIM))] or [(word, DIM)]
+        short = [x for a in on for x in ((" ●", a["color"]),)]
+        return fit(w, spread(left_, right, w), spread(left_[:1], right, w), spread(left_[:1], short, w), left_[:1])
+
+    needs = [s for s in ses if s["state"] == "wait"]
+    if needs:
+        out += rows(needs, [("Needs you", AMBER)])
+    here = [s for s in ses if s["state"] not in ("saved", "wait") and not s.get("place")]
+    if here:
+        out += rows(here, heading(HERE, here))
+    elif not needs and not q:
+        out += [BLANK, ([("No open sessions on " + HERE[0].lower() + HERE[1:], DIM)], None)]
+    for name, a, word in machines:
+        there = [s for s in ses if s.get("place") == name and s["state"] not in ("saved", "wait")]
+        if there:
+            out += rows(there, heading(name, there, word))
+    if saved:
+        text = "%d earlier" % len(saved)
+        out += [BLANK, ([(text, DIM)], None) if q else ([(text + "  ", DIM), ("e", ACCENT)], {"id": "earlier"})]
+        if earlier or q:
+            out += rows(saved, None)
+    return out if ses or not q else [BLANK, ([("Nothing matches.", DIM)], None)]
 
 
 # ---------------------------------------------------------------- screen
@@ -316,11 +1090,15 @@ def lines(ses, query, w, tick=0):
 class Screen:
     def __init__(self, scr):
         self.scr, self.first, self.rows = scr, 0, {}
-        self.attr = {PLAIN: 0, DIM: curses.A_DIM, BOLD: curses.A_BOLD}
+        self.attr = {PLAIN: 0, DIM: curses.A_DIM}
         curses.use_default_colors()
-        for i, (style, color) in enumerate(((GREEN, curses.COLOR_GREEN), (AMBER, curses.COLOR_YELLOW), (RED, curses.COLOR_RED), (BLUE, curses.COLOR_BLUE)), 1):
-            curses.init_pair(i, color, -1)
-            self.attr[style] = curses.color_pair(i)
+        for i, (style, color) in enumerate(((AMBER, curses.COLOR_YELLOW), (RED, curses.COLOR_RED), (ACCENT, curses.COLOR_BLUE),
+                                             *zip(COLORS, (curses.COLOR_CYAN, curses.COLOR_MAGENTA, curses.COLOR_GREEN, curses.COLOR_BLUE))), 1):
+            try:   # the terminal's own colours, so it fits light and dark
+                curses.init_pair(i, color, -1)
+                self.attr[style] = curses.color_pair(i)
+            except (curses.error, ValueError):
+                self.attr[style] = 0
         for call in (lambda: curses.curs_set(0), lambda: curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)):
             try:
                 call()
@@ -328,31 +1106,38 @@ class Screen:
                 pass
 
     def width(self):
-        return max(20, self.scr.getmaxyx()[1] - 4)
+        return max(16, min(100, self.scr.getmaxyx()[1] - 4))   # on a wide pane, the right edge stays near the names
+
+    def height(self):
+        return self.scr.getmaxyx()[0]
 
     def put(self, y, row, chosen=False):
         h, w = self.scr.getmaxyx()
-        x, extra = 2, curses.A_REVERSE if chosen else 0
-        if chosen:
-            self.scr.addnstr(y, 1, " " * (w - 2), w - 2, extra)
-        for text, style in row:
-            if x >= w - 1 or y >= h:
-                break
-            # the chosen line is one solid band: dim or coloured text would be hard to read there
-            text = cut(text, w - 1 - x) if wide(text) > w - 1 - x else text
-            self.scr.addstr(y, x, text, extra if chosen else self.attr[style])
-            x += wide(text)
+        if y >= h:
+            return
+        x = 2
+        try:
+            if chosen:
+                self.scr.addstr(y, 0, "▌", self.attr[ACCENT])
+            for text, style in (t for t in row if t[0]):
+                text = cut(text, w - 1 - x)
+                if not text:
+                    break
+                self.scr.addstr(y, x, text, self.attr[PLAIN if chosen and style == DIM else style])
+                x += wide(text)
+        except curses.error:
+            pass   # the pane got smaller in this moment; the next picture is right again
 
     def draw(self, top, body, at, foot):
         """top stays, body scrolls so that line `at` shows, foot is the last line"""
         self.scr.erase()
-        h = self.scr.getmaxyx()[0]
+        h = self.height()
         for y, row in enumerate(top[:h - 1]):
             self.put(y, row)
         start, self.rows = len(top), {}
         room = max(1, h - start - 2)
         if at is not None:
-            lead = 2 if at >= 2 and body[at - 1][1] is None else 0   # keep a group's heading with its first line
+            lead = 2 if at >= 2 and room > 2 and body[at - 1][1] is None else 0   # keep a group's heading with its first line
             self.first = max(0, min(max(self.first, at - room + 1), at - lead))
         self.first = min(self.first, max(0, len(body) - room))
         for i in range(self.first, min(len(body), self.first + room)):
@@ -360,34 +1145,44 @@ class Screen:
             if y < h - 1:
                 self.put(y, body[i][0], i == at)
                 self.rows[y] = i
+        below = sum(1 for x in body[self.first + room:] if x[1] is not None)
         if h > start + 2:
+            if below:
+                self.put(h - 2, spread([], [("↓ %d more" % below, DIM)], self.width()))
             self.put(h - 1, foot)
         self.scr.refresh()
 
 
-KEYS = [("↵", "continue"), ("/", "search"), ("r", "refresh"), ("q", "close")]
+def footer(keys, w, note=""):
+    """[(key, what it does, how soon to leave it out)]: only as many as fit"""
+    keys = list(keys)
+
+    def row():
+        return [x for i, (k, what, _) in enumerate(keys) for x in ((("   " if i else "") + k, PLAIN), (" " + what, DIM))]
+    while len(keys) > 1 and size(row()) > w:
+        keys.remove(max(keys, key=lambda k: k[2]))
+    return spread(row(), [(note, DIM)], w) if note and size(row()) + 3 + wide(note) <= w else row()
 
 
-def footer(keys):
-    row = []
-    for k, what in keys:
-        row += [(k, BOLD), (" " + what + "    ", DIM)]
-    return row
-
-
-def choose(sc, top, body, foot, on_key=None, tick=None):
-    """the picked entry's value; None: back. body(): [(row, value or None)]"""
-    want, sc.first, n = None, 0, 0
+def choose(sc, top, body, foot, on_key=None, tick=None, want=None, esc=True):
+    """the picked entry's value; None: back (with esc=False only by q, so that one Esc too many doesn't close the panel). body(): [(row, value or None)]"""
+    sc.first, n, moved, at, hold = 0, 0, want is not None, 0, 0
     sc.scr.timeout(250 if tick else 1000)
     while True:
         items = body(n)
         spots = [i for i, x in enumerate(items) if x[1] is not None]
         ids = [items[i][1]["id"] for i in spots]
-        k = ids.index(want) if want in ids else 0
-        want = ids[k] if ids else None
-        sc.draw(top(), items, spots[k] if spots else None, foot())
+        before = want
+        if moved and want is not None and want not in ids and ids:   # the picked one ended: the mark stays at its place
+            want = ids[min(at, len(ids) - 1)]
+        k = ids.index(want) if want in ids and moved else 1 if ids[:1] == ["earlier"] and len(ids) > 1 else 0
+        want, at = ids[k] if ids else want, k
+        if (n or before) and ids and want != before:   # the mark went to another one by itself: nothing happens to that until the person has seen it
+            hold = time.time() + 1.5
+        sc.draw(top(), items, spots[k] if spots else None, foot(want if ids else None))
         key = sc.scr.getch()
         n += 1
+        moved = moved or key != -1
         if key == curses.KEY_MOUSE:
             try:
                 y = curses.getmouse()[2]
@@ -395,19 +1190,28 @@ def choose(sc, top, body, foot, on_key=None, tick=None):
                 continue
             i = sc.rows.get(y)
             if i in spots:
-                if spots.index(i) == k:
+                to = items[i][1]["id"]
+                if to == "earlier" and on_key:
+                    on_key(ord("e"))
+                elif to == want:
                     return items[i][1]
-                want = items[i][1]["id"]
+                want = to
             continue
-        if on_key and on_key(key):
-            continue
+        did = on_key(key) if on_key else None
+        if did:
+            if did is True or did["id"] == "to" and time.time() < hold:
+                continue
+            return did
         if key in (curses.KEY_DOWN, ord("j")) and ids:
             want = ids[min(k + 1, len(ids) - 1)]
         elif key in (curses.KEY_UP, ord("k")) and ids:
             want = ids[max(k - 1, 0)]
-        elif key in (10, 13, curses.KEY_ENTER) and spots:
-            return items[spots[k]][1]
-        elif key in (27, ord("q")):
+        elif key in (10, 13, curses.KEY_ENTER) and spots and time.time() >= hold:
+            if want == "earlier" and on_key:
+                on_key(ord("e"))
+            else:
+                return items[spots[k]][1]
+        elif key == ord("q") or key == 27 and esc:
             return None
 
 
@@ -424,14 +1228,33 @@ def command(cloud, s, acct, login=False):
     return [TOOL] + rest, s["cwd"]
 
 
-def ask(sc, head, taken):
+COPY = "This opens a copy. The session itself keeps running, so close it then: otherwise both may work on the same thing."
+
+
+def sure(sc, s, a):
+    """asks before a second copy of an open session starts"""
+    def head():
+        w = sc.width()
+        return [[("", PLAIN)], [("Open a copy on ", PLAIN), ("● ", a["color"]), (cut(a["name"], max(4, w - 17)), PLAIN)], [(middle(s["name"], w), DIM)], [("", PLAIN)],
+                *[[(t, AMBER)] for t in textwrap.wrap(COPY, w)]]
+    sc.scr.timeout(1000)
+    while True:
+        sc.draw(head(), [], None, footer([("↵", "open the copy", 0), ("esc", "back", 1)], sc.width()))
+        k = sc.scr.getch()
+        if k in (10, 13, curses.KEY_ENTER):
+            return True
+        if k in (27, ord("q")):
+            return False
+
+
+def ask(sc, head, taken, title="Name for the new account", good=NAME, rule="Letters, digits, - and _ only.", go="sign in"):
     """a short name for a new account, or None"""
     text = ""
     while True:
-        ok = bool(NAME.match(text)) and text not in taken
-        note = "" if ok or not text else "This name is taken." if text in taken else "Letters, digits, - and _ only."
-        sc.draw(head() + [[("", PLAIN)], [("NAME FOR THE NEW ACCOUNT", BOLD)], [(text, PLAIN), ("▏", BLUE)], [(note or "For example: work", AMBER if note else DIM)]],
-                [], None, footer([("↵", "sign in"), ("esc", "back")]))
+        ok = bool(good.match(text)) and text not in taken
+        note = "" if ok or not text else "This name is taken." if text in taken else rule
+        sc.draw(head() + [[("", PLAIN)], [(title, DIM)], [(text, PLAIN), ("▏", ACCENT)], [(note or "For example: work", AMBER if note else DIM)]],
+                [], None, footer(([("↵", go, 0)] if ok else []) + [("esc", "back", 1)], sc.width()))
         k = sc.scr.getch()
         if k == 27:
             return None
@@ -443,25 +1266,152 @@ def ask(sc, head, taken):
             text += chr(k)
 
 
-def panel(scr):
-    sc, cloud = Screen(scr), Cloud()
-    st = {"acc": accounts(), "ses": sessions(), "t": time.time(), "q": "", "typing": False}
+def account_list(acc, w, now):
+    rows = []
+    for a in acc:
+        left_ = [(cut(a["name"], min(20, w * 9 // 20)), PLAIN)] + ([("  in use", ACCENT)] if a["id"] == now else [])
+        rows.append((spread(left_, account_text(a, w - size(left_) - 2, roomiest(acc)), w), a))
+    return rows + [([("+ ", ACCENT), ("Sign in with another account", PLAIN)], {"id": "+"})]
+
+
+def choose_login(sc, cloud, machine=None, to=None):
+    """the saved subscriptions. From c, Enter changes all machines; from a session, only the machine it's on, and A all"""
+    on = {n: (cloud.account(n) or {}).get("name") for n in cloud.names}
+    want, at = on.get(machine) or cloud.chosen(), {}
+    if to:   # a number was pressed: the mark starts there
+        want = to["name"] if to["name"] in (cloud.saved or []) else want
+
+    def head():
+        w, n = sc.width(), len(cloud.names)
+        note = "Agents keep their conversations. Ready ones change now, working ones after their turn."
+        title = "Switch " + machine if machine else "Switch all %d cloud machines" % n if n > 1 else "Switch the cloud machine"
+        return [[("", PLAIN)], [(title, PLAIN)], *[[(t, DIM)] for t in textwrap.wrap(note, w)],
+                *[[(t, AMBER)] for t in textwrap.wrap("%s isn't saved for the cloud yet. Add it here, or pick another." % to["name"] if to and to["name"] not in (cloud.saved or []) else "", w)]]
+
+    def options(n):
+        cloud.refresh()
+        subs, w = sorted(cloud.subscriptions(), key=used), sc.width()
+        use, rows = [(cloud.account(m) or {}).get("name") for m in cloud.names], []
+        for a in subs:
+            n = use.count(a["name"])
+            left_ = [(cut(a["name"], 20), PLAIN)] + ([("  in use" if n == len(use) else "  on %d" % n, ACCENT)] if n else [])
+            rows.append((spread(left_, account_text(a, w - size(left_) - 2, roomiest(subs)), w), a))
+        if not subs:
+            rows = [([("Reading…" if cloud.saved is None else "No subscription saved yet", DIM)], None)]
+        return [BLANK] + rows + ([([("+ ", ACCENT), ("Add a subscription", PLAIN)], {"id": "+"})] if cloud.saved is not None else [])
+
+    def foot(want):
+        at["want"] = want
+        more = [("A", "all %d machines" % len(cloud.names), 2)] if machine and len(cloud.names) > 1 and want != "+" else []
+        go = "add" if want == "+" else "only " + machine if machine else "use on all" if len(cloud.names) > 1 else "use"
+        return footer(([("↵", go, 0)] if want else []) + more + [("esc", "back", 1)], sc.width())
+
+    def on_key(k):
+        return {"id": at["want"], "all": True} if k == ord("A") and machine and at.get("want") not in (None, "+") else False
+
+    while True:
+        a = choose(sc, head, options, foot, on_key, True, want)
+        if a is None:
+            return
+        if a["id"] != "+":
+            return cloud.change(a["id"], [machine] if machine and not a.get("all") else None)
+        first = not cloud.saved and not cloud.chosen()
+        name = ask(sc, lambda: [[("", PLAIN)], [("Add a subscription", DIM)], *[[(t, PLAIN)] for t in textwrap.wrap(
+            "Next, your browser opens. Sign in with the subscription you want to add, then paste the token here once.", sc.width())]],
+            (cloud.saved or []) + ["shared"], "Name for this subscription", re.compile(r"[a-z0-9][a-z0-9-]{0,19}\Z"), "Small letters, digits and - only.", "next")
+        if not name:
+            continue
+        curses.def_prog_mode()
+        curses.endwin()
+        ok = add_login(cloud, name)
+        curses.reset_prog_mode()
+        sc.scr.clear()
+        if ok:
+            cloud.read_saved()
+            want = name
+            if first:   # the first one: there is nothing to choose between
+                return cloud.change(name)
+
+
+def add_login(cloud, name):
+    """the guided step, in the plain terminal. The token goes from the person's paste into the Secret; this program never sees it."""
+    secret = "CLAUDE_LOGIN_" + name.upper().replace("-", "_")
+    print("\n  1  In the browser, sign in to \"%s\".\n     Claude then shows a token here. Copy it.\n" % name, flush=True)
+    try:
+        ok = subprocess.run(["claude", "setup-token"]).returncode == 0
+        if ok:
+            print("\n  2  Paste the token and press Enter. It stays invisible.\n", flush=True)
+            ok = subprocess.run(cloud.secrets("set", secret, "--ai", "anthropic")).returncode == 0
+    except (OSError, KeyboardInterrupt):
+        ok = False
+    if ok:   # a token that was copied over a line break is saved cut off; its length is all that can be checked
+        try:
+            size_ = next(x["size"] for x in json.loads(cloud.out(cloud.secrets("ls", "--json")))["items"] if x["name"] == secret)
+        except (ValueError, KeyError, TypeError, StopIteration):
+            size_ = WHOLE
+        if size_ < WHOLE:
+            print("\n  That was only %d characters, a token is longer. Please add it again and copy all of it." % size_)
+            ok = False
+    else:
+        print("\n  Not saved.")
+    termios.tcflush(0, termios.TCIFLUSH)   # the rest of a paste with a line break must not become keys
+    if not ok:
+        try:
+            input("\n  Press Enter to go back. ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    # Claude showed the token above: take it off the screen and out of what can be scrolled back to
+    sys.stdout.write("\033[H\033[2J\033[3J")
+    sys.stdout.flush()
+    return ok
+
+
+def run(scr):
+    """the panel; it doesn't close before every machine has been told about a change"""
+    cloud = Cloud()
+    chosen = panel(scr, cloud)
+    sc, n = Screen(scr), 0
+    scr.timeout(250)
+    while cloud.jobs > 0:
+        sc.draw([[("", PLAIN)], [(SPIN[n % len(SPIN)] + " Telling the machines…", PLAIN)], [("This closes by itself.", DIM)]], [], None, footer([], sc.width()))
+        scr.getch()
+        n += 1
+    bad = ["%s: %s" % (m, t) for m, t in cloud.said.items() if t] if n else []
+    while bad:   # what went wrong is not lost with the panel
+        w = sc.width()
+        sc.draw([[("", PLAIN)], [("Not every machine changed", PLAIN)], *[[(x, AMBER)] for t in bad for x in textwrap.wrap(t, w)]], [], None, footer([("↵", "close", 0)], w))
+        if scr.getch() in (10, 13, curses.KEY_ENTER, 27, ord("q")):
+            break
+    return chosen
+
+
+def panel(scr, cloud):
+    sc, limits, tabs = Screen(scr), Limits(), Tabs()
+    st = {"acc": accounts(), "ses": sessions(), "t": time.time(), "q": "", "typing": False, "earlier": False, "mine": None, "subs": [], "numbers": {}}
+    # with nothing open, the earlier conversations are what you came for
+    st["earlier"] = all(s["state"] == "saved" for s in st["ses"])
 
     def refresh(force=False):
         cloud.refresh(force)
-        if force or time.time() - st["t"] > 10:
-            st.update(acc=accounts(), ses=sessions(), t=time.time())
+        tabs.refresh(force)
+        if force or limits.news or time.time() - st["t"] > 10:
+            limits.news = False
+            st.update(acc=accounts(), ses=sessions(tabs=tabs.names), t=time.time())
+        limits.refresh(st["acc"], force)
+        st["mine"] = in_use(st["acc"], st["ses"], st["mine"])
+        st["subs"] = subscriptions(st["acc"], st["ses"], cloud, st["numbers"])
 
     def top():
-        w = sc.width()
-        rows = [[("", PLAIN)], [("ACCOUNTS", BOLD)]] + [account_row(a, w, roomiest(st["acc"])) for a in st["acc"]]
+        w, h = sc.width(), sc.height()
+        rows = overview(st["subs"], st["ses"], cloud, limits, w, h, int(time.time() * 4))
         if st["typing"] or st["q"]:
-            rows += [[("", PLAIN)], [("/ ", BOLD), (st["q"], PLAIN), ("▏" if st["typing"] else "", BLUE)]]
+            rows += [[("", PLAIN)], [("/ ", PLAIN), (st["q"], PLAIN), ("▏" if st["typing"] else "", ACCENT)]]
         return rows
 
     def body(n):
         refresh()
-        return lines(st["ses"] + cloud.sessions(), st["q"], sc.width(), n)
+        steps = {a["id"]: a["step"] for _, x in cloud.logins() for a in x["agents"] if a["step"] != "done"}
+        return lines(st["ses"] + cloud.sessions(), st["q"], sc.width(), n, st["subs"], cloud.machines(), st["earlier"], steps)
 
     def on_key(k):
         if st["typing"]:
@@ -478,6 +1428,14 @@ def panel(scr):
             return True
         if k == ord("/"):
             st["typing"] = True
+        elif k == ord("e") and not st["q"]:
+            st["earlier"] = not st["earlier"]
+        elif k == ord("c") and cloud.on() and not st["q"]:
+            return {"id": "login"}
+        elif ord("1") <= k <= ord("9") and any(a["n"] == k - 48 for a in st["subs"]):
+            return {"id": "to", "to": next(a for a in st["subs"] if a["n"] == k - 48)}
+        elif k == ord("a") and not st["q"]:
+            return {"id": "accounts"}
         elif k == ord("r"):
             refresh(True)
         elif k == 27 and st["q"]:
@@ -486,18 +1444,90 @@ def panel(scr):
             return False
         return True
 
-    def foot():
-        return footer([("↵", "done"), ("esc", "clear")] if st["typing"] else KEYS) + ([("reading cloud…", DIM)] if cloud.busy else [])
+    def foot(want):
+        st["want"] = want
+        last = max([a["n"] for a in st["subs"]] or [1])
+        go = [("↵", ("hide" if st["earlier"] else "show") if want == "earlier" else "move", 0)] if want else []
+        if want and want != "earlier" and last > 1:
+            s = next((x for x in st["ses"] + cloud.sessions() if x["id"] == want), {})
+            go = [("1-%d" % last, "switch " + s["place"] if s.get("place") else "continue it there" if s.get("state") == "saved" else "open a copy there", 0)]
+        slim = sc.width() < 60
+        if slim and go and want != "earlier":
+            go = [(go[0][0], "switch" if s.get("place") else "continue" if s.get("state") == "saved" else "copy", 0)] if last > 1 else go
+        if st["typing"]:
+            keys = [("↵", "done", 0), ("esc", "clear", 1)]
+        elif st["q"]:
+            keys = go + [("/", "search", 3), ("esc", "clear", 2), ("q", "close", 4)]
+        else:
+            keys = go + ([("c", "cloud" if slim else "all cloud", 1)] if cloud.on() else []) + [("a", "new" if slim else "new session", 5), ("/", "search", 3), ("r", "read" if slim else "read limits", 4), ("q", "close", 2)]
+        return footer(keys, sc.width(), "reading…" if limits.busy or cloud.busy and not cloud.moving() else "")
 
+    def accounts_view():
+        """every account of this computer; Enter starts a new session with it"""
+        def head():
+            return [[("", PLAIN)], [("Accounts on " + HERE[0].lower() + HERE[1:], PLAIN)], *[[(t, DIM)] for t in textwrap.wrap("Enter starts a new session with the account.", sc.width())]]
+
+        def options(n):
+            refresh()
+            return [BLANK] + account_list(sorted(st["acc"], key=used), sc.width(), st["mine"])
+
+        def keys(want):
+            at["want"] = want
+            return footer([("↵", "sign in" if want == "+" else "new session", 0)] + ([("n", "name it", 2)] if want == "main" else []) + [("esc", "back", 1)], sc.width())
+        at = {}
+        while True:
+            a = choose(sc, head, options, keys, lambda k: {"id": "name"} if k == ord("n") and at.get("want") == "main" else False, None, at.get("want"))
+            if a is None:
+                return None
+            if a["id"] == "name":
+                name = ask(sc, head, [x["id"] for x in st["acc"]], "Name for the normal login", go="save")
+                if name:
+                    call("main", name)
+                    refresh(True)
+                continue
+            name = a["id"] if a["id"] != "+" else ask(sc, head, [x["id"] for x in st["acc"]])
+            if name:
+                t = shlex.quote(TOOL)
+                new = a["id"] == "+" or not a["in"] and name != "main"
+                return (["/bin/sh", "-c", "%s %s auth login && exec %s %s" % (t, name, t, name)] if new else [TOOL, name]), HOME
+
+    last = None
     while True:
-        s = choose(sc, top, body, foot, on_key, True)
+        s = choose(sc, top, body, foot, on_key, True, last, False)
         if s is None:
             return None
-        note = "It continues where it stopped." if s["state"] == "saved" else "A copy continues with the account. The open session stays as it is."
+        if s["id"] == "login":
+            choose_login(sc, cloud)
+            continue
+        if s["id"] == "accounts":
+            new = accounts_view()
+            if new:
+                return new
+            continue
+        to = None
+        if s["id"] == "to":   # a number: the picked session goes to that subscription
+            to = s["to"]
+            s = next((x for x in st["ses"] + cloud.sessions() if x["id"] == st.get("want")), None)
+            if not s:
+                continue
+        last = s["id"]
+        if to and not s.get("place") and not to.get("cloud") and to["id"] != s["acct"]:
+            if s["state"] != "saved" and not sure(sc, s, to):
+                continue
+            return command(cloud, s, to["id"], not to["in"] and to["id"] != "main")
+        if to and not s.get("place") and to["id"] == s["acct"]:
+            continue
+        if s.get("place") and s["acct"] not in ("", "main"):
+            pass
+        elif s.get("place") and s["state"] != "saved" and cloud.on():   # these change in place, together with their machine
+            choose_login(sc, cloud, s["place"], to)
+            continue
+        note = "%s isn't signed in on this computer. " % to["name"] if to and to.get("cloud") and not s.get("place") else ""
+        note += "It continues here where it stopped." if s["state"] == "saved" else COPY
 
         def head():
             w = sc.width()
-            return [[("", PLAIN)], [("CONTINUE", BOLD)], [(cut(s["name"], w), PLAIN)], [(cut(note, w), DIM)]]
+            return [[("", PLAIN)], [("Continue with another account", DIM)], [(middle(s["name"], w), PLAIN)], *[[(t, DIM)] for t in textwrap.wrap(note, w)]]
 
         def here():
             return cloud.data[s["place"]]["accounts"] if s.get("place") in cloud.data else st["acc"]
@@ -505,12 +1535,10 @@ def panel(scr):
         def options(n):
             refresh()
             acc = sorted(here(), key=used)
-            title = "WITH ACCOUNT" + (" ON " + s["place"].upper() if s.get("place") else "")
-            return [([("", PLAIN)], None), ([(title, BOLD)], None)] + [(account_row(a, sc.width(), roomiest(acc)), a) for a in acc] + [
-                ([("+ ", GREEN), ("Sign in with another account", PLAIN)], {"id": "+"})]
+            return [BLANK] + ([([("Accounts on " + s["place"], DIM)], None)] if s.get("place") else []) + account_list(acc, sc.width(), s["acct"])
 
         while True:
-            a = choose(sc, head, options, lambda: footer([("↵", "start"), ("esc", "back")]))
+            a = choose(sc, head, options, lambda want: footer([("↵", "sign in" if want == "+" else "continue with it", 0), ("esc", "back", 1)], sc.width()))
             if a is None:
                 break
             if a["id"] != "+":
@@ -525,13 +1553,16 @@ def main():
     if "--record" in sys.argv:
         return record()
     if "--json" in sys.argv:
-        return print(json.dumps({"accounts": accounts(), "sessions": sessions(20)}))
+        return print(json.dumps({"accounts": [pack(a) for a in accounts()], "sessions": sessions(20),
+                                 **({"login": cloud_login().status(), "logins": [pack(a) for a in accounts(True)]} if cloud_login() else {})}))
     if "--once" in sys.argv:
-        rows = [[("ACCOUNTS", BOLD)]] + [account_row(a, 96, roomiest(accounts())) for a in accounts()] + [r for r, _ in lines(sessions(), "", 96)]
+        acc, ses, cloud = accounts(), sessions(), Cloud()
+        subs = subscriptions(acc, ses, cloud)
+        rows = overview(subs, ses, cloud, Limits(), 96, 60) + [r for r, _ in lines(ses, "", 96, 0, subs)]
         print("\n".join("".join(t for t, _ in r).rstrip() for r in rows))
         return
     os.environ.setdefault("ESCDELAY", "25")
-    chosen = curses.wrapper(panel)
+    chosen = curses.wrapper(run)
     if chosen:
         argv, cwd = chosen
         os.chdir(cwd if os.path.isdir(cwd) else HOME)

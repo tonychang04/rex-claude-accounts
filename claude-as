@@ -44,4 +44,8 @@ if [ ! -d "$dir" ]; then   # a new account; existing account folders are left as
   done
 fi
 unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
-export CLAUDE_CONFIG_DIR="$dir"; exec claude "$@"
+export CLAUDE_CONFIG_DIR="$dir"
+if grep -qs '"CLAUDE_CODE_OAUTH_TOKEN"' "$main/settings.json"; then   # the cloud login in the shared settings would win over it
+  exec claude --settings '{"env":{"CLAUDE_CODE_OAUTH_TOKEN":""}}' "$@"
+fi
+exec claude "$@"

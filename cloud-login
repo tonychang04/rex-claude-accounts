@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""cloud-login: which Claude subscription the agents on this machine use. claude-panel calls it on your cloud machines.
+The machine never holds a token: each subscription is an InstaBox Secret, and this machine only has its placeholder.
+
+  cloud-login use NAME     use the subscription NAME here. Idle agents in tmux restart and go on with their
+                           conversation; a working one does so after its turn. No agent is ever killed.
+  cloud-login status       the login, and how far each agent is, as JSON
+  cloud-login resume ID    start a conversation again as it was started before (used by "use")
+"""
+import fcntl, glob, json, os, re, shutil, subprocess, sys, threading, time
+
+HOME = os.path.expanduser("~")
+MAIN = HOME + "/.claude"
+SETTINGS = MAIN + "/settings.json"
+STATE = os.environ.get("CLOUD_LOGIN_DIR", HOME + "/.config/claude-panel")
+DELIVERED = os.environ.get("CLOUD_LOGIN_ENV", "/run/instabox/secrets/env")
+VAR, PREFIX = "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_LOGIN_"
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,19}\Z")
+ID = re.compile(r"[0-9a-f-]{36}\Z")
+SHELLS = ("bash", "zsh", "sh", "fish", "dash", "ksh")
+# claude's options that a restarted conversation keeps: without a value, with one, with several
+ALONE = set("--dangerously-skip-permissions --allow-dangerously-skip-permissions --verbose --ide --chrome --no-chrome --brief --strict-mcp-config "
+            "--disable-slash-commands --restricted --safe-mode --ax-screen-reader --exclude-dynamic-system-prompt-sections".split())
+ONE = set("--model --permission-mode --effort --agent --append-system-prompt --system-prompt --settings --setting-sources --fallback-model --name -n "
+          "--autocompact --plugin-dir --debug-file".split())
+MANY = set("--add-dir --allowedTools --allowed-tools --disallowedTools --disallowed-tools --mcp-config --betas --tools".split())
+
+
+class Problem(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- files
+
+def load(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, d):
+    path = os.path.realpath(path)   # settings.json may be a link into somebody's dotfiles
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+        json.dump(d, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def history():
+    """[{"name", "since", "old"}], oldest first. old: the processes that ran at that moment and so keep the login before it.
+    No times are compared: the clock of a machine that was paused jumps."""
+    h = load(STATE + "/cloud-login.json").get("history")
+    return [dict(x, old=x.get("old") or []) for x in h if isinstance(x, dict) and NAME.match(str(x.get("name")))] if isinstance(h, list) else []
+
+
+def login_of(key):
+    """the login a process uses, or None: from before there was one here"""
+    h = history()
+    while h and key in h[-1]["old"]:
+        h.pop()
+    return h[-1]["name"] if h else None
+
+
+def login_of_session(sid):
+    return next((login_of(a["key"]) for a in agents(panes=False).values() if a["id"] == sid), None)
+
+
+def placeholder(name, wait=0):
+    """what this machine has in place of the token; the real one is put in outside of the machine"""
+    var = VAR if name == "shared" else PREFIX + name.upper().replace("-", "_")   # "shared": the login from before there were names
+    end = time.time() + wait
+    while True:
+        try:
+            with open(DELIVERED) as f:
+                got = re.search(r"^export %s=(.*)$" % var, f.read(), re.M)
+        except OSError:
+            got = None
+        if got:
+            value = got[1].strip().strip("'\"")
+            if not re.match(r"ibsec_[0-9a-f]{64}\Z", value):
+                raise Problem("The Secret for %s is saved with its real value (--direct). Add the subscription again." % name)
+            return value
+        if time.time() >= end:
+            raise Problem("This machine doesn't have the Secret for %s." % name)
+        time.sleep(1)
+
+
+# ---------------------------------------------------------------- agents
+
+def proc(pid, what):
+    try:
+        with open("/proc/%d/%s" % (pid, what), "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def key_of(pid):
+    """a process, also when its number is used again later; None when it's gone"""
+    stat = proc(pid, "stat").decode("utf-8", "replace").rpartition(")")[2].split()
+    return "%d:%s" % (pid, stat[19]) if len(stat) > 19 and stat[0] != "Z" else None
+
+
+def parent(pid):
+    stat = proc(pid, "stat").decode("utf-8", "replace").rpartition(")")[2].split()
+    return int(stat[1]) if len(stat) > 1 else 0
+
+
+def agents(panes=True):
+    """the open conversations of this machine's own login"""
+    out = {}
+    for p in glob.glob(MAIN + "/sessions/*.json"):
+        d = load(p)
+        pid, sid = d.get("pid"), str(d.get("sessionId"))
+        if not isinstance(pid, int) or not ID.match(sid) or d.get("kind", "interactive") != "interactive":
+            continue
+        key = key_of(pid)
+        if key is None or b"claude" not in proc(pid, "cmdline"):
+            continue
+        out[sid] = {"id": sid, "pid": pid, "name": str(d.get("name") or "Untitled"), "status": d.get("status"), "key": key,
+                    "quiet": time.time() - (d.get("statusUpdatedAt") or 0) / 1000.0, "pane": pane_of(pid) if panes else None}
+    return out
+
+
+def tmux(*args):
+    try:
+        r = subprocess.run(("tmux",) + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def pane_of(pid):
+    """the tmux pane a process shows in, or None"""
+    try:
+        tty = os.readlink("/proc/%d/fd/0" % pid)
+    except OSError:
+        return None
+    for line in (tmux("list-panes", "-a", "-F", "#{pane_id} #{pane_tty}") or "").splitlines():
+        pane, _, t = line.partition(" ")
+        if t == tty:
+            return pane
+    return None
+
+
+def options(argv):
+    """the options to start the conversation with again, or None when there's one this script doesn't know.
+    What was asked at the start is left out: it's already in the conversation."""
+    out, i = [], 1
+    while i < len(argv):
+        a, i = argv[i], i + 1
+        key = a.split("=", 1)[0] if a.startswith("--") else a
+        if key in ("--continue", "-c", "--fork-session"):
+            continue
+        if key in ("--resume", "-r", "--session-id"):
+            if "=" not in a and i < len(argv) and not argv[i].startswith("-"):
+                i += 1
+        elif key in ALONE:
+            out.append(a)
+        elif key in ONE or key in MANY:
+            out.append(a)
+            if "=" not in a:
+                n = 1 if key in ONE else len(argv)
+                while i < len(argv) and n and (key in ONE or not argv[i].startswith("-")):
+                    out.append(argv[i])
+                    i, n = i + 1, n - 1
+        elif a.startswith("-"):
+            return None
+    return out
+
+
+def prompt_text(screen):
+    """what stands in the input line, or None when there is no input line, for example because a dialog is open"""
+    for line in reversed(screen.splitlines()):
+        if not re.sub(r"\x1b\[[0-9;:]*m", "", line).strip(" │|").startswith("❯"):
+            continue
+        text, dim, rev = "", False, False
+        for code, char in re.findall(r"\x1b\[([0-9;:]*)m|(.)", line):
+            if char:
+                # a suggestion is dim, and the cursor stands on its first letter
+                if not dim and not (rev and not text.strip(" \u00a0│|❯")):
+                    text += char
+                continue
+            for c in (code or "0").split(";"):
+                dim = True if c == "2" else False if c in ("0", "22") else dim
+                rev = True if c == "7" else False if c in ("0", "27") else rev
+        return text.replace("\u00a0", " ").strip(" │|").lstrip("❯").strip()
+    return None
+
+
+# ---------------------------------------------------------------- the switch
+
+_steps = threading.Lock()
+
+
+def step(sid, what, why=""):
+    with _steps:
+        d = load(STATE + "/steps.json")
+        if (d.get(sid) or {}).get("step") != what or (d.get(sid) or {}).get("why") != why:
+            d[sid] = {"step": what, "why": why, "t": int(time.time())}
+            save(STATE + "/steps.json", d)
+
+
+def restart(a):
+    """close one idle conversation and start it again"""
+    sid, pid, pane, key = a["id"], a["pid"], a["pane"], a["key"]
+    if not pane:
+        return step(sid, "hand", "not in tmux")
+    argv = [x.decode("utf-8", "replace") for x in proc(pid, "cmdline").split(b"\0")[:-1]]
+    keep = options(argv) if argv else None
+    if keep is None:
+        return step(sid, "hand", "unknown option")
+    root, inmode = (tmux("display-message", "-p", "-t", pane, "#{pane_pid} #{pane_in_mode}") or "0 1").split()
+    direct = int(root) == pid                                     # the pane runs claude itself, without a shell
+    shell = proc(int(root), "comm").decode("utf-8", "replace").strip()
+    if not direct and not (parent(pid) == int(root) and shell in SHELLS and b"-c" not in proc(int(root), "cmdline").split(b"\0")):
+        return step(sid, "hand", "started by another program")
+    if inmode != "0":
+        return step(sid, "typed", "scrolled back")
+    text = prompt_text(tmux("capture-pane", "-e", "-p", "-t", pane) or "")
+    if text != "":
+        return step(sid, "typed", "a dialog is open" if text is None else "unsent text in it")
+    save("%s/resume/%s.json" % (STATE, sid), {"argv0": argv[0], "options": keep, "cwd": os.readlink("/proc/%d/cwd" % pid)})
+    step(sid, "closing")
+    tmux("send-keys", "-t", pane, "-l", "/exit")
+    time.sleep(.5)
+    if prompt_text(tmux("capture-pane", "-e", "-p", "-t", pane) or "") != "/exit":   # somebody typed at the same moment
+        tmux("send-keys", "-t", pane, "BSpace", "BSpace", "BSpace", "BSpace", "BSpace")
+        return step(sid, "typed", "unsent text in it")
+    if direct:
+        tmux("set-option", "-p", "-t", pane, "remain-on-exit", "on")   # else the pane closes together with claude
+    tmux("send-keys", "-t", pane, "Enter")
+    # from here on it's only waiting: closing can take a while, and nobody is killed for being slow
+    asked = time.time()
+    while key_of(pid) == key:
+        if time.time() - asked > 20:
+            step(sid, "closing", "it asks something before it closes")
+        time.sleep(.3)
+    step(sid, "starting")
+    line = "%s resume %s" % (os.path.realpath(__file__), sid)
+    if direct:
+        tmux("respawn-pane", "-t", pane, line)
+        tmux("set-option", "-p", "-u", "-t", pane, "remain-on-exit")
+    else:
+        for _ in range(50):
+            if (tmux("display-message", "-p", "-t", pane, "#{pane_current_command}") or "").strip() in SHELLS:
+                break
+            time.sleep(.2)
+        time.sleep(.3)
+        tmux("send-keys", "-t", pane, "-l", " " + line)
+        tmux("send-keys", "-t", pane, "Enter")
+    for _ in range(120):
+        new = agents().get(sid)
+        if new and new["pid"] != pid:
+            return step(sid, "done")
+        time.sleep(.5)
+    step(sid, "failed", "claude --resume " + sid)
+
+
+def resume(sid):
+    """become claude with the conversation, as it was started before"""
+    path = "%s/resume/%s.json" % (STATE, sid)
+    d = load(path)
+    if not ID.match(sid) or not d:
+        raise Problem("There is nothing to start again for this conversation.")
+    if os.path.isdir(d["cwd"]):
+        os.chdir(d["cwd"])
+    exe = d["argv0"] if "/" in d["argv0"] and os.path.basename(d["argv0"]) == "claude" and os.access(d["argv0"], os.X_OK) else shutil.which("claude") or HOME + "/.local/bin/claude"
+    os.unlink(path)
+    os.environ.pop(VAR, None)
+    # The person chose to continue these conversations with the other account, so claude need not ask again. Only here:
+    # everywhere else its question stays on.
+    os.environ["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] = "1"
+    os.execv(exe, ["claude"] + d["options"] + ["--resume", sid])
+
+
+def only_one():
+    lock = open(STATE + "/worker.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except OSError:
+        lock.close()
+
+
+def work():
+    """bring every agent to the chosen login; ends when there's nothing left that it can do"""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    lock = only_one()
+    if not lock:
+        return   # one is at it already, and it reads the choice again before every step
+    running = {}
+    while True:
+        h, waiting = history(), False
+        for a in agents().values():
+            sid = a["id"]
+            if not h or a["key"] not in h[-1]["old"] or sid in running and running[sid].is_alive():
+                continue
+            if a["status"] == "waiting":
+                step(sid, "asks")
+            elif a["status"] != "idle" or a["quiet"] < 3:
+                step(sid, "turn")
+            else:
+                running[sid] = threading.Thread(target=restart, args=(a,), daemon=True)
+                running[sid].start()
+                time.sleep(1)   # not all at once
+            waiting = waiting or (load(STATE + "/steps.json").get(sid) or {}).get("step") != "hand"
+        if not waiting and not any(t.is_alive() for t in running.values()):
+            return
+        time.sleep(2)
+
+
+def spawn():
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "work"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def use(name):
+    if not NAME.match(name):
+        raise Problem("Use only small letters, digits and - in the name.")
+    value = placeholder(name, 45)
+    try:
+        with open(SETTINGS) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    except ValueError:
+        d = None
+    if not isinstance(d, dict) or not isinstance(d.get("env", {}), dict):
+        raise Problem("~/.claude/settings.json on this machine can't be read as JSON. Nothing was changed.")
+    h = history()
+    if d.get("env", {}).get(VAR) != value or not h or h[-1]["name"] != name:
+        d.setdefault("env", {})[VAR] = value
+        save(SETTINGS, d)
+        old = [a["key"] for a in agents(panes=False).values()]
+        save(STATE + "/cloud-login.json", {"history": (h + [{"name": name, "since": time.time(), "old": old}])[-20:]})
+        save(STATE + "/steps.json", {})
+    spawn()
+
+
+def warning():
+    """a login that claude prefers to a subscription; only the names are looked at"""
+    d = load(SETTINGS)
+    env = d.get("env") if isinstance(d.get("env"), dict) else {}
+    found = [k for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY") if env.get(k)] + (["apiKeyHelper"] if d.get("apiKeyHelper") else [])
+    try:
+        with open(DELIVERED) as f:
+            text = f.read()
+        found += [k for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY") if k not in found and re.search(r"^export %s=" % k, text, re.M)]
+    except OSError:
+        pass
+    return found[0] if found else None
+
+
+def status():
+    h, steps, out = history(), load(STATE + "/steps.json"), []
+    if not h:
+        return {"name": None, "since": None, "agents": [], "warning": None}
+    for a in agents().values():
+        s = steps.get(a["id"]) or {}
+        what = "done" if a["key"] not in h[-1]["old"] else s.get("step") if s.get("step") not in (None, "done") else {
+            "idle": "closing", "waiting": "asks"}.get(a["status"], "turn")
+        out.append({"id": a["id"], "name": a["name"], "step": what, "why": s.get("why", "") if what != "done" else ""})
+    if any(a["step"] in ("turn", "asks", "typed", "closing") for a in out):
+        lock = only_one()
+        if lock:   # nobody is at it any more, for example because the program was stopped
+            lock.close()
+            spawn()
+    # one that didn't come back has no process any more, but must not be forgotten
+    out += [{"id": i, "name": "", "step": s["step"], "why": s.get("why", "")} for i, s in steps.items()
+            if s.get("step") in ("closing", "starting", "failed") and time.time() - s.get("t", 0) < 3600 and i not in [a["id"] for a in out]]
+    return {"name": h[-1]["name"], "since": h[-1]["since"], "agents": sorted(out, key=lambda a: a["name"]), "warning": warning()}
+
+
+def main():
+    a = sys.argv[1:]
+    try:
+        if len(a) == 2 and a[0] == "use":
+            use(a[1])
+            print(json.dumps(status()))
+        elif len(a) == 2 and a[0] == "resume":
+            resume(a[1])
+        elif a == ["status"]:
+            print(json.dumps(status()))
+        elif a == ["work"]:
+            work()
+        else:
+            print(__doc__.strip())
+            return 2
+    except Problem as e:
+        print(json.dumps({"error": str(e)}) if a[0] == "use" else str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

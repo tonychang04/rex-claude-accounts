@@ -1,0 +1,96 @@
+#!/bin/bash
+# agent-tab: shows in the terminal's tab what a Claude Code session inside tmux is doing: working, needs you, done.
+# Claude Code reports this by itself (OSC 7501), but not inside tmux. Its hooks call this script, so nothing is polled.
+#   agent-tab install     add the hooks to ~/.claude/settings.json; running sessions pick them up at once
+#   agent-tab uninstall   take them out again
+set -u
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+
+b64() { printf %s "${1:0:200}" | tr -d '\000-\037\177' | base64 | tr -d '\n'; }
+
+send() { # TTY REPORT: tmux hands it on to the terminals that show this pane
+  printf '\033Ptmux;\033\033]7501;%s\033\033\\\033\\' "$2" > "$1" 2>/dev/null
+}
+
+setup() { # let this pane's reports through, also while another pane shows, and repeat them to a terminal that comes later
+  tmux set-option -p -t "$TMUX_PANE" allow-passthrough all 2>/dev/null || tmux set-option -p -t "$TMUX_PANE" allow-passthrough on 2>/dev/null
+  for h in client-attached client-session-changed; do tmux set-hook -g "$h[75]" "run-shell -b \"'$self' again #{q:session_name}\"" 2>/dev/null; done
+}
+
+report() { # STATE [KIND] [MESSAGE]
+  local r="state=$1:app=claude-code"
+  [ -n "${2:-}" ] && r="$r:kind=$2"
+  [ -n "${3:-}" ] && r="$r:msg=$(b64 "$3")"
+  [ "$r" = "$now" ] && return 0
+  [ -z "$now" ] && setup
+  tmux set-option -p -t "$TMUX_PANE" @agent_tab "$r" 2>/dev/null || return 0
+  send "$tty" "$r"
+}
+
+change_hooks() { python3 - "$self" "$1" <<'PY'
+import json, os, sys
+me, add = sys.argv[1], sys.argv[2] == "install"
+path = os.path.realpath(os.path.expanduser("~/.claude/settings.json"))
+try:
+    with open(path) as f:
+        d = json.load(f)
+except FileNotFoundError:
+    d = {}
+except ValueError:
+    sys.exit("~/.claude/settings.json can't be read as JSON. Nothing was changed.")
+hooks = d.setdefault("hooks", {})
+for event in list(hooks):   # ours only; every other hook stays as it is
+    for group in hooks[event]:
+        group["hooks"] = [h for h in group.get("hooks", []) if not str(h.get("command")).startswith("'%s' " % me)]
+    hooks[event] = [g for g in hooks[event] if g["hooks"]]
+    if not hooks[event]:
+        del hooks[event]
+if add:
+    for event, matcher in (("SessionStart", "startup|resume|clear"), ("UserPromptSubmit", ""), ("PermissionRequest", ""), ("PreToolUse", "AskUserQuestion"),
+                           ("PostToolUse", ""), ("PostToolUseFailure", ""), ("Elicitation", ""), ("Stop", ""), ("StopFailure", ""), ("Interrupt", ""), ("SessionEnd", "")):
+        group = {"hooks": [{"type": "command", "command": "'%s' %s" % (me, event), "timeout": 5}]}
+        hooks.setdefault(event, []).append(dict(group, matcher=matcher) if matcher else group)
+if not hooks:
+    del d["hooks"]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+if os.path.exists(path):
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+os.replace(tmp, path)
+print("Tab states are on." if add else "Tab states are off.")
+PY
+}
+
+case "${1:-}" in
+  install|uninstall) change_hooks "$1"; exit;;
+  again) # SESSION: a terminal was attached or shows another session, and knows nothing yet
+    tmux list-panes -s -t "=$2" -F '#{pane_tty} #{@agent_tab}' 2>/dev/null | while read -r tty r; do [ -n "$r" ] && send "$tty" "$r"; done; exit 0;;
+  ""|-h|--help) sed -n '2,5p' "$self" | cut -c3-; exit 0;;
+esac
+
+[ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || exit 0   # outside tmux Claude Code does it itself
+in=$(cat)
+tty=$(tmux display-message -p -t "$TMUX_PANE" '#{pane_tty}' 2>/dev/null) || exit 0
+now=$(tmux show-options -pqv -t "$TMUX_PANE" @agent_tab 2>/dev/null)
+field() { sed -n "s/.*[{,] *\"$1\" *: *\"\\([^\"\\\\]*\\)\".*/\\1/p" <<<"$in" | head -1; }
+
+case "$1" in
+  SessionStart) report idle;;
+  UserPromptSubmit) report working;;
+  PostToolUse|PostToolUseFailure) report working;;                 # also after a permission was given
+  PermissionRequest)
+    t=$(field tool_name)
+    if [ "$t" = AskUserQuestion ]; then report blocked question "Claude has a question"; else report blocked permission "Claude wants to use ${t:-a tool}"; fi;;
+  PreToolUse) report blocked question "Claude has a question";;
+  Elicitation) report blocked question "Claude has a question";;
+  Stop) # with work still running in the background it isn't done yet
+    if grep -qE '[{,] *"background_tasks" *: *\[ *\{' <<<"$in"; then report working; else report "done"; fi;;
+  StopFailure)
+    case "$(field error)$(field error_type)" in *auth*|*login*) report blocked auth "Claude needs a login";; *) report error "" "Claude stopped with an error";; esac;;
+  Interrupt) report idle;;
+  SessionEnd) report clear; tmux set-option -pu -t "$TMUX_PANE" @agent_tab 2>/dev/null;;
+esac
+exit 0
