@@ -302,7 +302,7 @@ def accounts(logins=False):
         for x in [d] + (d.get("log") or []):
             if x.get("five") or x.get("week"):
                 seen[x.get("acct")] = max(seen.get(x.get("acct"), 0), number(x.get("t")) or 0)
-    fresh = {d.get("acct"): d.get("t") for d in files if str(d.get("session_id")).startswith("limits-")}
+    fresh = {d.get("acct"): d.get("t") for d in files if str(d.get("session_id")).startswith("limits-") and (d.get("five") or d.get("week"))}
     login = (cloud_login().history() or [{}])[-1].get("name") if cloud_login() else None
 
     def account(n, keys, name, who=None, also=(), five=five):
@@ -979,10 +979,10 @@ def same(a, b):
         return a["sub"] == b["sub"]
     old, new = sorted((a, b), key=lambda x: x["read"] or 0)
     x, y = old["week"], new["week"]
-    if not (x["end"] and y["end"] and x["p"] is not None and y["p"] is not None and abs(x["end"] - y["end"]) < 1800):
+    if not (x["end"] and y["end"] and x["p"] is not None and y["p"] is not None and abs(x["end"] - y["end"]) < 600):
         return False
     hours = ((new["read"] or 0) - (old["read"] or 0)) / 3600.0
-    return -1 <= y["p"] - x["p"] <= 6 + 10 * hours   # use only grows, so the older number is the lower one
+    return -1 <= y["p"] - x["p"] <= min(20, 6 + 10 * hours)   # use only grows, so the older number is the lower one
 
 
 def subscriptions(acc, ses, cloud, numbers=None):
@@ -990,10 +990,13 @@ def subscriptions(acc, ses, cloud, numbers=None):
     The ones in use stand first. numbers: what has a number already keeps it, so that a key always means the same card."""
     out = [dict(a, on=[], key=a["id"], here=sum(s["acct"] == a["id"] and s["state"] != "saved" and not s.get("place") for s in ses)) for a in acc]
     for ms, b in cloud.groups():
-        other = lambda a: a.get("sub") and b.get("sub") and a["sub"] != b["sub"]
+        def other(a):
+            x, y = a["week"]["end"], b["week"]["end"]
+            return a["sub"] != b["sub"] if a.get("sub") and b.get("sub") else bool(x and y and abs(x - y) > 1800)
         hit = next((a for a in out if same(a, b)), None) or next((a for a in out if a["name"] == b["name"] and b.get("login") and not other(a)), None)
         if hit:
             hit["on"] += ms
+            hit["login"] = b.get("login") or hit.get("login")   # what the cloud calls it
             if (b["read"] or 0) > (hit["read"] or 0):
                 hit.update({k: b[k] for k in ("five", "week", "read", "guess")})
         else:
@@ -1279,6 +1282,7 @@ def choose_login(sc, cloud, machine=None, to=None):
     on = {n: (cloud.account(n) or {}).get("name") for n in cloud.names}
     want, at = on.get(machine) or cloud.chosen(), {}
     if to:   # a number was pressed: the mark starts there
+        to = dict(to, name=to.get("login") or to["name"])
         want = to["name"] if to["name"] in (cloud.saved or []) else want
 
     def head():
@@ -1511,7 +1515,7 @@ def panel(scr, cloud):
             if not s:
                 continue
         last = s["id"]
-        if to and not s.get("place") and not to.get("cloud") and to["id"] != s["acct"]:
+        if to and not s.get("place") and not to.get("cloud") and (to["id"] != s["acct"] or s["state"] == "saved"):
             if s["state"] != "saved" and not sure(sc, s, to):
                 continue
             return command(cloud, s, to["id"], not to["in"] and to["id"] != "main")

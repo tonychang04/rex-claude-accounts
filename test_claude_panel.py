@@ -421,6 +421,28 @@ class Cards(Utc):
         here = account((20, 3 * D), id="own login", name="own login", sub=a)
         self.assertEqual(len(cp.subscriptions([here], [], self.cloud(m1=(self.own(20, sub=b), [])))), 2)
 
+    def test_without_a_fingerprint_a_guess_stays_careful(self):
+        far = account((80, 3 * D + 1200), id="main", name="normal login")
+        self.assertFalse(cp.same(account((10, 3 * D), read=9 * H), far))
+        self.assertFalse(cp.same(account((10, 3 * D), read=9 * H), account((80, 3 * D))))
+        c = self.cloud(m1=(self.own(80, end=6 * D), []))
+        c.data["m1"]["login"] = {"name": "team", "since": 1, "agents": []}
+        self.assertEqual(len(cp.subscriptions([account((10, 3 * D), id="team", name="team")], [], c)), 2)
+
+    def test_a_card_knows_what_the_cloud_calls_it(self):
+        c = self.cloud(m1=(self.own(20), []))
+        c.data["m1"]["login"] = {"name": "team", "since": 1, "agents": []}
+        got = cp.subscriptions([account((20, 3 * D), id="side", name="side")], [], c)
+        self.assertEqual([(a["name"], a["login"], a["on"]) for a in got], [("side", "team", ["m1"])])
+        sc, c.saved, seen = mock.Mock(), ["studio", "team"], []
+        sc.width.return_value = 80
+        def choose(sc, head, options, foot, on_key, tick, want):
+            seen.append((want, " ".join(text(r) for r in head())))
+        with mock.patch.object(cp, "choose", choose):
+            cp.choose_login(sc, c, "m1", got[0])
+        self.assertEqual(seen[0][0], "team")
+        self.assertNotIn("isn't saved", seen[0][1])
+
     def test_a_number_stays_with_its_card(self):
         first, second, numbers, c = account((1, D)), account((2, D), id="b", name="b"), {}, cp.Cloud()
         self.assertEqual([(a["id"], a["n"]) for a in cp.subscriptions([first, second], [], c, numbers)], [("work", 1), ("b", 2)])
@@ -445,6 +467,11 @@ class Cards(Utc):
             self.assertEqual(cp.accounts()[0]["week"]["p"], 95)
             sign_in("new", 2000)
             self.assertIsNone(cp.accounts()[0]["week"]["p"])
+            sign_in("old", 3000)
+            cp.keep("limits-main", "default", None, {"used_percentage": 95, "resets_at": NOW + 6 * D})
+            self.assertTrue(cp.accounts()[0]["fresh"])
+            sign_in("new", 4000)
+            self.assertFalse(cp.accounts()[0]["fresh"])   # so its limits are read right away
             cp.keep("s2", "default", None, {"used_percentage": 5, "resets_at": NOW + 2 * D})
             self.assertEqual(cp.accounts()[0]["week"]["p"], 5)
 
