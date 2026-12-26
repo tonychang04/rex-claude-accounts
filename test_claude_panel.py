@@ -475,6 +475,119 @@ class Cards(Utc):
             cp.keep("s2", "default", None, {"used_percentage": 5, "resets_at": NOW + 2 * D})
             self.assertEqual(cp.accounts()[0]["week"]["p"], 5)
 
+    def test_an_idle_session_of_the_old_login_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(cp, USAGE=d + "/usage", ROOT=d + "/acc", HOME=d, NAMES=d + "/n.json"):
+            def sign_in(who, t):
+                with open(d + "/.claude.json", "w") as f:
+                    json.dump({"oauthAccount": {"accountUuid": who, "organizationUuid": "o"}}, f)
+                os.utime(d + "/.claude.json", (t, t))
+
+            def script(sid, p, end):   # a status line script that doesn't say whose number it is
+                with open(d + "/usage/%s.json" % sid, "w") as f:
+                    json.dump({"t": NOW, "acct": "default", "session_id": sid, "five": None, "week": {"used_percentage": p, "resets_at": end}}, f)
+            week = lambda: cp.accounts()[0]["week"]["p"]
+            old, new = {"used_percentage": 95, "resets_at": NOW + 6 * D}, {"used_percentage": 5, "resets_at": NOW + 2 * D}
+            sign_in("old", 1000)
+            cp.keep("idle", "default", None, old)
+            cp.keep("limits-main", "default", None, old)
+            script("plain", 95, NOW + 6 * D)
+            self.assertEqual(week(), 95)
+            sign_in("new", 2000)
+            cp.keep("idle", "default", None, old)   # it repeats what it knew
+            self.assertIsNone(week())
+            cp.keep("limits-main", "default", None, new)
+            self.assertEqual(week(), 5)
+            script("moved", 7, NOW + 2 * D + 1)
+            self.assertEqual(week(), 7)
+
+    def folder(self):
+        """a home folder: (sign_in(who), script(session, percent, end, five)), with a status line script that doesn't say whose number it is"""
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = mock.patch.multiple(cp, USAGE=d.name + "/usage", ROOT=d.name + "/acc", HOME=d.name, NAMES=d.name + "/n.json")
+        p.start()
+        self.addCleanup(p.stop)
+        os.makedirs(d.name + "/usage")
+        times = iter(range(1000, 9000, 1000))
+
+        def sign_in(who):
+            with open(d.name + "/.claude.json", "w") as f:
+                json.dump({"oauthAccount": {"accountUuid": who, "organizationUuid": "o"}}, f)
+            t = next(times)
+            os.utime(d.name + "/.claude.json", (t, t))
+
+        def script(sid, p, end, five=None, t=NOW):
+            with open(d.name + "/usage/%s.json" % sid, "w") as f:
+                json.dump({"t": t, "acct": "default", "session_id": sid, "five": five, "week": {"used_percentage": p, "resets_at": end}}, f)
+        return sign_in, script
+
+    def test_a_login_change_during_a_reading(self):
+        sign_in, _ = self.folder()
+        sign_in("a")
+        limits = cp.Limits()
+
+        def run(*args, **more):
+            sign_in("b")
+            return mock.Mock(stdout=json.dumps({"result": "Current week (all models): 95% used \u00b7 resets Jan 16 at 7am (UTC)"}).encode())
+        with mock.patch.object(cp.subprocess, "run", run):
+            limits.read("main")
+            self.assertEqual(limits.said["main"], "the login changed")
+            self.assertIsNone(cp.accounts()[0]["week"]["p"])
+            limits.read("main")   # the next one counts
+        self.assertEqual((limits.said["main"], cp.accounts()[0]["week"]["p"]), ("", 95))
+
+    def test_an_idle_session_does_not_hide_the_five_hours(self):
+        sign_in, script = self.folder()
+        sign_in("b")
+        cp.keep("limits-main", "default", {"used_percentage": 80, "resets_at": NOW + 2 * H}, {"used_percentage": 5, "resets_at": NOW + 2 * D})
+        script("idle", 95, NOW + 6 * D, t=NOW + 5)
+        self.assertEqual([cp.accounts()[0][k]["p"] for k in ("five", "week")], [80, 5])
+
+    def test_back_on_the_first_login_after_its_week_ended(self):
+        sign_in, script = self.folder()
+        sign_in("a")
+        with mock.patch.object(cp.time, "time", lambda: NOW - 2 * D):
+            cp.keep("limits-main", "default", None, {"used_percentage": 40, "resets_at": NOW - D})
+        sign_in("b")
+        with mock.patch.object(cp.time, "time", lambda: NOW - D / 2):
+            cp.keep("s", "default", None, {"used_percentage": 90, "resets_at": NOW + 5 * D})
+        script("plain", 90, NOW + 5 * D)
+        sign_in("a")
+        got = cp.accounts()[0]
+        self.assertEqual((got["week"]["p"], got["guess"]), (0, True))
+
+    def test_a_new_login_is_read_at_once(self):
+        limits, a, ran = cp.Limits(), dict(account((5, D)), fresh=0), []
+        with mock.patch.object(limits, "read", ran.append):
+            for sub in ("a" * 12, "a" * 12, "b" * 12):
+                limits.refresh([dict(a, sub=sub)])
+                time.sleep(.05)
+                limits.busy.clear()
+        self.assertEqual(len(ran), 2)
+
+    def test_a_late_fingerprint_leaves_no_gap(self):
+        x, y, numbers, c = "a" * 12, "b" * 12, {}, cp.Cloud()
+        one = lambda i, s: account((5, D), id=i, name=i, sub=s)
+        cp.subscriptions([one("main", None), one("side", x)], [], c, numbers)
+        self.assertEqual([a["n"] for a in cp.subscriptions([one("main", x), one("new", y)], [], c, numbers)], [1, 2])
+
+    def test_a_failed_reading_is_tried_again_soon(self):
+        limits, a, ran = cp.Limits(), dict(account((5, D)), fresh=NOW - 2 * H), []
+        with mock.patch.object(limits, "read", ran.append), mock.patch.object(cp.time, "time", lambda: at[0]):
+            for at, said, want in (([NOW], "", 1), ([NOW + 60], "no answer", 1), ([NOW + 130], "no answer", 2), ([NOW + 300], "", 2)):
+                limits.said["work"] = said
+                limits.refresh([a])
+                time.sleep(.05)
+                limits.busy.clear()
+                self.assertEqual(len(ran), want, at)
+
+    def test_a_number_goes_with_the_subscription_to_another_folder(self):
+        a, b, numbers, c = "a" * 12, "b" * 12, {}, cp.Cloud()
+        one = lambda i, s: account((5, D), id=i, name=i, sub=s)
+        cp.subscriptions([one("main", a), one("side", b)], [], c, numbers)
+        got = cp.subscriptions([one("main", b), one("home", a)], [], c, numbers)
+        self.assertEqual([(x["id"], x["n"]) for x in got], [("home", 1), ("main", 2)])
+
     def test_a_missed_change_is_not_forgotten_when_the_machine_answers(self):
         c = self.cloud(m1=(self.own(5), []))
         c.conf = {"ssh": ["x"]}
@@ -504,7 +617,7 @@ class TabNames(unittest.TestCase):
     def test_tab_names_come_from_the_program_in_the_pane(self):
         t = cp.Tabs()
         pane = lambda i: {"block_id": "b%d" % i}
-        said = {"ls": {"sessions": [{"session_id": "s"}]}, "inspect": {"windows": [{"label": "uploader", "layers": [{"blocks": [pane(1), pane(2)]}]}, {"label": "", "layers": [{"blocks": [pane(3)]}]}]}}
+        said = {"ls": {"sessions": [{"session_id": "s"}]}, "inspect": {"windows": [{"label": "uploader", "layers": [{"blocks": [pane(1), pane(2)]}]}, {"label": "Window ab12cd34", "layers": [{"blocks": [pane(1)]}]}, {"label": "", "layers": [{"blocks": [pane(3)]}]}]}}
         def ask(*a):
             return {"foreground": {"pid": 7} if a[3] == "b1" else None} if a[0] == "block" else said[a[1]]
         with mock.patch.object(t, "ask", ask):

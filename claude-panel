@@ -75,6 +75,8 @@ def keep(sid, acct, five, week):
     new = {"t": now, "acct": acct, "session_id": sid, "five": five, "week": week, "sub": (who or {}).get("sub")}
     old = load(path) or {}
     log = [x for x in old.get("log") or [{k: old.get(k) for k in ("t", "acct", "five", "week")}] if (x.get("t") or 0) > now - WEEK]
+    if not sid.startswith("limits-") and log and log[-1].get("sub") and all(log[-1].get(k) == new[k] for k in ("acct", "five", "week")):
+        new["sub"] = log[-1]["sub"]   # the same numbers again: they're from the login they came from first
     # the log keeps when a number was first seen: an idle session repeats its old numbers for hours
     if not log or any(log[-1].get(k) != new[k] for k in ("acct", "five", "week")):
         log.append({k: new[k] for k in ("t", "acct", "five", "week", "sub")})
@@ -125,19 +127,24 @@ class Limits:
     def refresh(self, acc, force=False):
         for a in acc:
             n, now = a["id"], time.time()
-            old = now - max(a["fresh"] or 0, self.tried.get(n, 0)) > 1800
+            # after a failure, for example while the computer woke up, soon again
+            old = now - (a["fresh"] or 0) > 1800 and now - self.tried.get((n, a.get("sub")), 0) > (120 if self.said.get(n) else 1800)
             if a["in"] and not a.get("cloud") and n not in self.busy and (force or old):
                 self.busy.add(n)
-                self.tried[n] = now
+                self.tried[n, a.get("sub")] = now
                 threading.Thread(target=self.read, args=(n,), daemon=True).start()
 
     def read(self, n):
         try:
             with self.lock:
+                who = (profile(n) or {}).get("sub")
                 r = subprocess.run([TOOL, n, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", ""],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90, cwd=HOME)
             text = r.stdout.decode("utf-8", "replace")
             got = read_usage(str(json.loads(text[text.index("{"):]).get("result")), time.time())
+            if (profile(n) or {}).get("sub") != who:   # signed in to another one meanwhile: nobody knows whose number this is
+                self.said[n] = "the login changed"
+                return
             if got:
                 keep("limits-" + n, "default" if n == "main" else n, got.get("five"), got.get("week"))
             self.said[n] = "" if got else "Claude Code gives no number for it"
@@ -176,7 +183,8 @@ class Tabs:
                             pid = self.ask("block", "call", "-b", b["block_id"], "process")["foreground"]["pid"]
                         except (ValueError, KeyError, TypeError, subprocess.SubprocessError):
                             continue   # a pane without a program
-                        out[pid] = clean(w["label"])[:60]
+                        if not re.match(r"Window [0-9a-f]{6,}\Z", w["label"]):   # Rex's own name for a tab without one
+                            out[pid] = clean(w["label"])[:60]
             self.names = out
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             pass   # no Rex here, or an older one: the names stay as Claude Code gives them
@@ -188,14 +196,42 @@ def readings():
     return [d for d in (load(p) for p in glob.glob(USAGE + "/*.json")) if d]
 
 
-def of_now(d):
-    """a reading without what was read while this account's folder was signed in to another subscription"""
-    def ok(x):
+def of_now(files):
+    """the readings without those of a login this account's folder had before. A reading that names its subscription is checked by
+    that. One that doesn't (another status line script wrote it, or an idle session repeats old numbers) counts only when its week
+    ends together with the newest one that does."""
+    subs, known, before = {}, {}, set()
+
+    def week_end(x):
+        return number((x.get("week") or {}).get("resets_at"))
+
+    def now_of(x):
         n = str(x.get("acct"))
-        now = None if n.startswith("login:") else (profile("main" if n == "default" else n) or {}).get("sub")
-        return not (now and x.get("sub")) or now == x["sub"]
-    log = [x for x in d.get("log") or [] if ok(x)]
-    return dict(d, log=log) if ok(d) else dict(d, log=log, five=None, week=None)
+        if n not in subs:
+            subs[n] = None if n.startswith("login:") else (profile("main" if n == "default" else n) or {}).get("sub")
+        return subs[n]
+    for d in files:
+        for x in [d] + (d.get("log") or []):
+            if x.get("sub") and now_of(x):
+                if x["sub"] != now_of(x):
+                    before.add(x.get("acct"))
+                elif week_end(x) and (number(x.get("t")) or 0) >= known.get(x.get("acct"), (0, 0))[0]:
+                    known[x.get("acct")] = (number(x.get("t")) or 0, week_end(x))
+
+    def ok(x):
+        if not now_of(x):
+            return True
+        if x.get("sub"):
+            return x["sub"] == now_of(x)
+        t, end = known.get(x.get("acct"), (0, 0))
+        if not end:
+            return x.get("acct") not in before
+        return bool(week_end(x)) and (abs(week_end(x) - end) < 120 or x.get("acct") not in before and end < time.time() and (number(x.get("t")) or 0) > end)
+    out = []
+    for d in files:
+        log = [x for x in d.get("log") or [] if ok(x)]
+        out.append(dict(d, log=log) if ok(d) else dict(d, log=log, five=None, week=None))
+    return out
 
 
 def number(x):
@@ -296,7 +332,7 @@ def profile(n):
 def accounts(logins=False):
     """the subscriptions of this machine; two names for the same one make one entry. With logins=True: what this machine knows
     about each cloud login it has used"""
-    now, files, seen = time.time(), [of_now(d) for d in readings()], {}
+    now, files, seen = time.time(), of_now(readings()), {}
     five, week = points(files, "five"), points(files, "week")
     for d in files:
         for x in [d] + (d.get("log") or []):
@@ -310,7 +346,7 @@ def accounts(logins=False):
             return sorted((x for k in keys for x in pts.get(k, [])), key=lambda x: x[0])
         end = max([x[2] for x in all_(week)] or [0])
         read = max([seen.get(k) or 0 for k in keys]) or None
-        last = max((d for d in files if d.get("acct") in keys), key=lambda d: number(d.get("t")) or 0, default={})
+        last = max((d for d in files if d.get("acct") in keys and (d.get("five") or d.get("week"))), key=lambda d: number(d.get("t")) or 0, default={})
         if not last.get("five"):   # not every plan has one, and an old number says nothing about now
             five = {}
         return {"id": n, "name": name, "five": window(all_(five), FIVE, now), "week": window(all_(week), WEEK, now), "read": read,
@@ -1003,8 +1039,15 @@ def subscriptions(acc, ses, cloud, numbers=None):
             out.append(dict(b, id="cloud:" + ms[0], key="cloud:" + (b.get("login") or b.get("sub") or ms[0]), on=ms, here=0, cloud=True))
     numbers = {} if numbers is None else numbers
     out.sort(key=lambda a: (not a["here"], not a["on"]))
-    for a in out:
-        numbers.setdefault(a["key"], len(numbers) + 1)
+    taken = set()
+    for a in out:   # the number belongs to the subscription, also when another folder is signed in to it later
+        if a.get("sub") and a["sub"] not in taken:
+            if a["key"] in numbers:
+                first = numbers.pop(a["key"])
+                numbers[a["sub"]] = min(first, numbers.get(a["sub"], first))
+            a["key"] = a["sub"]
+        taken.add(a["key"])
+        numbers.setdefault(a["key"], max(numbers.values(), default=0) + 1)
     out.sort(key=lambda a: numbers[a["key"]])
     return [dict(a, n=numbers[a["key"]], color=COLORS[(numbers[a["key"]] - 1) % len(COLORS)]) for a in out]
 
